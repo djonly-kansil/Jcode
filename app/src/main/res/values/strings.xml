@@ -1,0 +1,35 @@
+<resources>
+    <string name="app_name">JCode</string>
+    <string name="nav_editor">Editor</string>
+    <string name="nav_source_control">Source Control</string>
+    <string name="nav_repositories">Repositories</string>
+    <string name="nav_accounts">Git Accounts &amp; Credentials</string>
+    <string name="nav_preview">Web Preview</string>
+    <string name="nav_settings">Settings</string>
+    <string name="nav_backup">Backup &amp; Restore</string>
+    <string name="nav_lsp">Language Services</string>
+    <string name="nav_linux_terminal">Linux Runtime</string>
+    <string name="action_save">Save</string>
+    <string name="action_preview">Preview</string>
+    <string name="action_explorer">Explorer</string>
+    <string name="action_terminal">Terminal</string>
+    <string name="action_close">Close</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_confirm">Confirm</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_rename">Rename</string>
+    <string name="action_copy">Copy</string>
+    <string name="action_move">Move</string>
+    <string name="action_paste">Paste</string>
+    <string name="action_new_file">New File</string>
+    <string name="action_new_folder">New Folder</string>
+    <string name="action_open_external_folder">Open External Folder (SAF)</string>
+    <string name="cd_open_explorer">Open project explorer</string>
+    <string name="cd_toggle_terminal">Toggle bottom panel</string>
+    <string name="cd_run_preview">Open web preview</string>
+    <string name="cd_source_control">Open source control</string>
+    <string name="cd_save_file">Save active file</string>
+    <string name="cd_more_options">More options</string>
+    <string name="cd_close_tab">Close tab</string>
+    <string name="cd_back">Navigate back</string>
+</resources>

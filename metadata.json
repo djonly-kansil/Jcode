@@ -1,0 +1,6 @@
+{
+  "name": "JCode",
+  "description": "Lightweight native Android mobile IDE with offline CodeMirror 6 editing, JGit version control, multi-provider Git integration, integrated terminal, and live web preview.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,496 @@
+package com.example.ui.navigation
+
+import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.rememberNavController
+import androidx.navigation.toRoute
+import com.example.core.common.AppContainer
+import com.example.feature.accounts.AccountsAndReposViewModel
+import com.example.feature.accounts.CloneRepositoryScreen
+import com.example.feature.accounts.GitAccountsScreen
+import com.example.feature.accounts.RepositoryManagerScreen
+import com.example.feature.git.BranchManagerScreen
+import com.example.feature.git.CommitScreen
+import com.example.feature.git.DiffViewerScreen
+import com.example.feature.git.GitHistoryScreen
+import com.example.feature.git.GitViewModel
+import com.example.feature.git.PullFetchScreen
+import com.example.feature.git.PushScreen
+import com.example.feature.git.SourceControlScreen
+import com.example.feature.preview.WebPreviewScreen
+import com.example.feature.settings.BackupRestoreScreen
+import com.example.feature.settings.LinuxModuleScreen
+import com.example.feature.settings.LspManagerScreen
+import com.example.feature.settings.SettingsScreen
+import com.example.feature.workspace.IdeWorkspaceScreen
+import com.example.feature.workspace.IdeWorkspaceViewModel
+import com.example.ui.theme.JCodeTheme
+import kotlinx.coroutines.launch
+import kotlinx.serialization.Serializable
+import java.io.File
+
+@Serializable object WorkspaceRoute
+@Serializable object SourceControlRoute
+@Serializable object CommitRoute
+@Serializable object PushRoute
+@Serializable object PullFetchRoute
+@Serializable object BranchManagerRoute
+@Serializable object GitHistoryRoute
+@Serializable object DiffViewerRoute
+@Serializable object GitAccountsRoute
+@Serializable object RepositoryManagerRoute
+@Serializable data class CloneRepoRoute(val initialUrl: String = "", val accountId: String? = null)
+@Serializable object WebPreviewRoute
+@Serializable object SettingsRoute
+@Serializable object BackupRestoreRoute
+@Serializable object LspManagerRoute
+@Serializable object LinuxModuleRoute
+
+@Composable
+fun JCodeRootApp(container: AppContainer) {
+    val workspaceVm: IdeWorkspaceViewModel = viewModel(factory = IdeWorkspaceViewModel.Factory(container))
+    val gitVm: GitViewModel = viewModel(factory = GitViewModel.Factory(container))
+    val accountsVm: AccountsAndReposViewModel = viewModel(factory = AccountsAndReposViewModel.Factory(container))
+
+    val workspaceState by workspaceVm.uiState.collectAsStateWithLifecycle()
+    val settings by workspaceVm.settings.collectAsStateWithLifecycle()
+    val gitStatus by workspaceVm.gitStatus.collectAsStateWithLifecycle()
+    val recentFiles by workspaceVm.recentFiles.collectAsStateWithLifecycle()
+    val lspConfigs by workspaceVm.lspConfigs.collectAsStateWithLifecycle()
+    val linuxState by workspaceVm.linuxModuleState.collectAsStateWithLifecycle()
+
+    val gitUiState by gitVm.uiState.collectAsStateWithLifecycle()
+    val accounts by accountsVm.accounts.collectAsStateWithLifecycle()
+    val remoteBindings by accountsVm.remoteBindings.collectAsStateWithLifecycle()
+    val accountsUiState by accountsVm.uiState.collectAsStateWithLifecycle()
+
+    val navController = rememberNavController()
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+
+    val safFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }
+            workspaceVm.attachSafWorkspace(treeUri)
+        }
+    }
+
+    val activeRepoDir = workspaceState.activeProject
+        ?.takeIf { !it.isExternalSaf }
+        ?.let { File(it.rootPathOrUri) }
+
+    JCodeTheme(
+        themeMode = settings.themeMode,
+        useDynamicColor = settings.useDynamicColors
+    ) {
+        NavHost(
+            navController = navController,
+            startDestination = WorkspaceRoute
+        ) {
+            composable<WorkspaceRoute> {
+                IdeWorkspaceScreen(
+                    uiState = workspaceState,
+                    settings = settings,
+                    gitStatus = gitStatus,
+                    recentFiles = recentFiles,
+                    lspConfigs = lspConfigs,
+                    linuxState = linuxState,
+                    onSelectProject = workspaceVm::switchProject,
+                    onCreateProject = workspaceVm::createProject,
+                    onOpenSafFolderPicker = { safFolderLauncher.launch(null) },
+                    onImportSafToInternal = workspaceVm::importActiveSafToInternal,
+                    onToggleFolder = workspaceVm::toggleFolder,
+                    onOpenFile = workspaceVm::openFileNode,
+                    onOpenRecentPath = workspaceVm::openFileByPath,
+                    onCreateFile = workspaceVm::createFile,
+                    onCreateFolder = workspaceVm::createFolder,
+                    onRenameNode = workspaceVm::renameNode,
+                    onDeleteNodes = workspaceVm::deleteNodes,
+                    onSetClipboard = workspaceVm::setClipboard,
+                    onPasteInto = workspaceVm::pasteInto,
+                    onToggleMultiSelect = workspaceVm::toggleMultiSelectMode,
+                    onToggleNodeSelect = workspaceVm::toggleNodeSelection,
+                    onSearchChange = workspaceVm::updateFileSearch,
+                    onRefreshExplorer = workspaceVm::refreshExplorerTree,
+                    onSelectTab = workspaceVm::selectTab,
+                    onCloseTabConfirmed = workspaceVm::closeTab,
+                    onEditorContentChanged = workspaceVm::onEditorContentChanged,
+                    onEditorCursorChanged = workspaceVm::onEditorCursorChanged,
+                    onSaveActiveTab = workspaceVm::saveActiveTab,
+                    onToggleFindBar = workspaceVm::toggleFindBar,
+                    onUpdateFindParams = workspaceVm::updateFindParams,
+                    onToggleBottomPanel = workspaceVm::toggleBottomPanel,
+                    onRunTerminalCommand = workspaceVm::executeTerminalCommand,
+                    onClearPreviewConsole = workspaceVm::clearPreviewConsole,
+                    onClearBanners = workspaceVm::clearBanners,
+                    onNavigateSourceControl = {
+                        workspaceVm.refreshGitStatusDebounced(immediate = true)
+                        navController.navigate(SourceControlRoute)
+                    },
+                    onNavigateRepositories = { navController.navigate(RepositoryManagerRoute) },
+                    onNavigateGitAccounts = { navController.navigate(GitAccountsRoute) },
+                    onNavigatePreview = { navController.navigate(WebPreviewRoute) },
+                    onNavigateSettings = { navController.navigate(SettingsRoute) },
+                    onNavigateBackup = { navController.navigate(BackupRestoreRoute) },
+                    onNavigateLspManager = { navController.navigate(LspManagerRoute) },
+                    onNavigateLinuxModule = { navController.navigate(LinuxModuleRoute) }
+                )
+            }
+
+            composable<SourceControlRoute> {
+                SourceControlScreen(
+                    activeProject = workspaceState.activeProject,
+                    gitStatus = gitStatus,
+                    gitUiState = gitUiState,
+                    onBack = { navController.popBackStack() },
+                    onRefreshStatus = { workspaceVm.refreshGitStatusDebounced(immediate = true) },
+                    onInitRepo = { dir ->
+                        gitVm.initRepository(dir) {
+                            workspaceVm.refreshGitStatusDebounced(immediate = true)
+                            workspaceVm.refreshProjects()
+                        }
+                    },
+                    onImportSafToInternal = workspaceVm::importActiveSafToInternal,
+                    onStageFile = { dir, path ->
+                        gitVm.stageFile(dir, path) { workspaceVm.refreshGitStatusDebounced(immediate = true) }
+                    },
+                    onUnstageFile = { dir, path ->
+                        gitVm.unstageFile(dir, path) { workspaceVm.refreshGitStatusDebounced(immediate = true) }
+                    },
+                    onStageAll = { dir ->
+                        gitVm.stageAll(dir) { workspaceVm.refreshGitStatusDebounced(immediate = true) }
+                    },
+                    onUnstageAll = { dir ->
+                        gitVm.unstageAll(dir) { workspaceVm.refreshGitStatusDebounced(immediate = true) }
+                    },
+                    onViewFileDiff = { dir, path, stagedOnly ->
+                        gitVm.loadWorkingDiff(dir, path.ifBlank { null }, stagedOnly)
+                        navController.navigate(DiffViewerRoute)
+                    },
+                    onOpenFileInEditor = { relPath ->
+                        activeRepoDir?.let { dir ->
+                            workspaceVm.openFileByPath(File(dir, relPath).absolutePath)
+                            navController.popBackStack(WorkspaceRoute, inclusive = false)
+                        }
+                    },
+                    onResolveConflict = { dir, path, strategy ->
+                        gitVm.resolveConflict(dir, path, strategy) {
+                            workspaceVm.reloadOpenFileIfPresent(path)
+                            workspaceVm.refreshGitStatusDebounced(immediate = true)
+                        }
+                    },
+                    onStashSave = { dir ->
+                        gitVm.stashSave(dir) {
+                            workspaceVm.refreshExplorerTree()
+                            workspaceVm.refreshGitStatusDebounced(immediate = true)
+                        }
+                    },
+                    onStashPop = { dir ->
+                        gitVm.stashPop(dir) {
+                            workspaceVm.refreshExplorerTree()
+                            workspaceVm.refreshGitStatusDebounced(immediate = true)
+                        }
+                    },
+                    onSaveRemote = { dir, name, url ->
+                        gitVm.saveRemote(dir, name, url) { workspaceVm.refreshGitStatusDebounced(immediate = true) }
+                    },
+                    onRemoveRemote = { dir, name ->
+                        gitVm.removeRemote(dir, name) { workspaceVm.refreshGitStatusDebounced(immediate = true) }
+                    },
+                    onCreateTag = { dir, tag, msg ->
+                        gitVm.createTag(dir, tag, msg) { workspaceVm.refreshGitStatusDebounced(immediate = true) }
+                    },
+                    onNavigateCommit = { navController.navigate(CommitRoute) },
+                    onNavigatePush = { navController.navigate(PushRoute) },
+                    onNavigatePull = { navController.navigate(PullFetchRoute) },
+                    onNavigateBranches = { navController.navigate(BranchManagerRoute) },
+                    onNavigateHistory = {
+                        activeRepoDir?.let { gitVm.loadCommitHistory(it) }
+                        navController.navigate(GitHistoryRoute)
+                    },
+                    onClearFeedback = gitVm::clearFeedback
+                )
+            }
+
+            composable<CommitRoute> {
+                CommitScreen(
+                    repoDir = activeRepoDir,
+                    gitStatus = gitStatus,
+                    gitUiState = gitUiState,
+                    onBack = { navController.popBackStack() },
+                    onMessageChange = gitVm::updateCommitMessage,
+                    onStageFile = { dir, path ->
+                        gitVm.stageFile(dir, path) { workspaceVm.refreshGitStatusDebounced(immediate = true) }
+                    },
+                    onUnstageFile = { dir, path ->
+                        gitVm.unstageFile(dir, path) { workspaceVm.refreshGitStatusDebounced(immediate = true) }
+                    },
+                    onStageAll = { dir ->
+                        gitVm.stageAll(dir) { workspaceVm.refreshGitStatusDebounced(immediate = true) }
+                    },
+                    onUnstageAll = { dir ->
+                        gitVm.unstageAll(dir) { workspaceVm.refreshGitStatusDebounced(immediate = true) }
+                    },
+                    onViewDiff = { dir, path, staged ->
+                        gitVm.loadWorkingDiff(dir, path, staged)
+                        navController.navigate(DiffViewerRoute)
+                    },
+                    onCommitConfirmed = { dir ->
+                        gitVm.commit(dir) {
+                            workspaceVm.refreshGitStatusDebounced(immediate = true)
+                            navController.popBackStack()
+                        }
+                    }
+                )
+            }
+
+            composable<PushRoute> {
+                PushScreen(
+                    repoDir = activeRepoDir,
+                    gitStatus = gitStatus,
+                    gitUiState = gitUiState,
+                    accounts = accounts,
+                    onBack = { navController.popBackStack() },
+                    onSelectAccount = gitVm::selectAccountOverride,
+                    onPush = { dir ->
+                        gitVm.push(dir, gitStatus) { workspaceVm.refreshGitStatusDebounced(immediate = true) }
+                    },
+                    onOpenAccounts = { navController.navigate(GitAccountsRoute) },
+                    onClearFeedback = gitVm::clearFeedback
+                )
+            }
+
+            composable<PullFetchRoute> {
+                PullFetchScreen(
+                    repoDir = activeRepoDir,
+                    gitStatus = gitStatus,
+                    gitUiState = gitUiState,
+                    accounts = accounts,
+                    onBack = { navController.popBackStack() },
+                    onSelectAccount = gitVm::selectAccountOverride,
+                    onFetch = { dir ->
+                        gitVm.fetch(dir, gitStatus) { workspaceVm.refreshGitStatusDebounced(immediate = true) }
+                    },
+                    onPull = { dir ->
+                        gitVm.pull(dir, gitStatus) {
+                            workspaceVm.refreshExplorerTree()
+                            workspaceVm.refreshGitStatusDebounced(immediate = true)
+                        }
+                    },
+                    onResolveConflict = { dir, path, strategy ->
+                        gitVm.resolveConflict(dir, path, strategy) {
+                            workspaceVm.reloadOpenFileIfPresent(path)
+                            workspaceVm.refreshGitStatusDebounced(immediate = true)
+                        }
+                    },
+                    onOpenAccounts = { navController.navigate(GitAccountsRoute) },
+                    onClearFeedback = gitVm::clearFeedback
+                )
+            }
+
+            composable<BranchManagerRoute> {
+                BranchManagerScreen(
+                    repoDir = activeRepoDir,
+                    gitStatus = gitStatus,
+                    gitUiState = gitUiState,
+                    onBack = { navController.popBackStack() },
+                    onCreateBranch = { dir, name, checkout ->
+                        gitVm.createBranch(dir, name, checkout) { workspaceVm.refreshGitStatusDebounced(immediate = true) }
+                    },
+                    onRenameBranch = { dir, old, newName ->
+                        gitVm.renameBranch(dir, old, newName) { workspaceVm.refreshGitStatusDebounced(immediate = true) }
+                    },
+                    onDeleteBranch = { dir, name ->
+                        gitVm.deleteBranch(dir, name, false) { workspaceVm.refreshGitStatusDebounced(immediate = true) }
+                    },
+                    onCheckoutBranch = { dir, name ->
+                        gitVm.checkoutBranch(dir, name) {
+                            workspaceVm.refreshExplorerTree()
+                            workspaceVm.refreshGitStatusDebounced(immediate = true)
+                        }
+                    },
+                    onMergeBranch = { dir, src ->
+                        gitVm.mergeBranch(dir, src) {
+                            workspaceVm.refreshExplorerTree()
+                            workspaceVm.refreshGitStatusDebounced(immediate = true)
+                        }
+                    }
+                )
+            }
+
+            composable<GitHistoryRoute> {
+                GitHistoryScreen(
+                    repoDir = activeRepoDir,
+                    commits = gitUiState.commitHistory,
+                    isBusy = gitUiState.isBusy,
+                    onBack = { navController.popBackStack() },
+                    onSelectCommit = { dir, commit ->
+                        gitVm.loadCommitDiff(dir, commit)
+                        navController.navigate(DiffViewerRoute)
+                    }
+                )
+            }
+
+            composable<DiffViewerRoute> {
+                DiffViewerScreen(
+                    title = gitUiState.diffTitle,
+                    diffFiles = gitUiState.diffFiles,
+                    onBack = { navController.popBackStack() }
+                )
+            }
+
+            composable<GitAccountsRoute> {
+                GitAccountsScreen(
+                    uiState = accountsUiState,
+                    accounts = accounts,
+                    defaultGithubClientId = settings.githubOAuthClientId,
+                    activeRemoteUrl = gitStatus.remoteUrl,
+                    remoteBindings = remoteBindings,
+                    onBack = { navController.popBackStack() },
+                    onSaveAccount = accountsVm::saveAndVerifyAccount,
+                    onStartDeviceFlow = accountsVm::startGitHubDeviceFlow,
+                    onCancelDeviceFlow = accountsVm::cancelDeviceFlow,
+                    onVerifyAccount = accountsVm::verifyExistingAccount,
+                    onSetDefault = accountsVm::setDefaultAccount,
+                    onRemoveAccount = accountsVm::removeAccount,
+                    onBindActiveRemote = accountsVm::bindRemoteToAccount,
+                    onClearMessages = accountsVm::clearMessages
+                )
+            }
+
+            composable<RepositoryManagerRoute> {
+                RepositoryManagerScreen(
+                    uiState = accountsUiState,
+                    accounts = accounts,
+                    localProjects = workspaceState.projects,
+                    activeProject = workspaceState.activeProject,
+                    activeRemoteUrl = gitStatus.remoteUrl,
+                    activeBranch = gitStatus.currentBranch,
+                    onBack = { navController.popBackStack() },
+                    onSwitchLocalProject = { proj ->
+                        workspaceVm.switchProject(proj)
+                        navController.popBackStack(WorkspaceRoute, inclusive = false)
+                    },
+                    onSelectAccount = { acc -> accountsVm.selectAccount(acc.id) },
+                    onLoadRepos = accountsVm::loadRepositoriesForAccount,
+                    onCreateRemoteRepo = accountsVm::createRemoteRepository,
+                    onOpenCloneScreen = { url, accId ->
+                        navController.navigate(CloneRepoRoute(initialUrl = url.orEmpty(), accountId = accId))
+                    },
+                    onLoadWorkflows = accountsVm::loadGitHubWorkflows,
+                    onDispatchWorkflow = accountsVm::dispatchGitHubWorkflow,
+                    onNavigateAccounts = { navController.navigate(GitAccountsRoute) },
+                    onClearMessages = accountsVm::clearMessages
+                )
+            }
+
+            composable<CloneRepoRoute> { backStackEntry ->
+                val args = backStackEntry.toRoute<CloneRepoRoute>()
+                CloneRepositoryScreen(
+                    initialUrl = args.initialUrl,
+                    initialAccountId = args.accountId,
+                    workspaceDirDisplay = container.internalWorkspaceManager.getWorkspacesRoot(settings.defaultWorkspaceSubdir).absolutePath,
+                    accounts = accounts,
+                    uiState = accountsUiState,
+                    onBack = { navController.popBackStack() },
+                    onClone = { url, folder, accId ->
+                        accountsVm.cloneRepository(url, folder, accId) { workspace ->
+                            workspaceVm.refreshProjects()
+                            workspaceVm.switchProject(workspace, openDefaultFile = true)
+                            navController.popBackStack(WorkspaceRoute, inclusive = false)
+                        }
+                    },
+                    onCancelClone = accountsVm::cancelClone,
+                    onOpenAccounts = { navController.navigate(GitAccountsRoute) }
+                )
+            }
+
+            composable<WebPreviewRoute> {
+                WebPreviewScreen(
+                    activeProject = workspaceState.activeProject,
+                    activeTabRelativePath = workspaceState.activeTab?.relativePath,
+                    settings = settings,
+                    consoleEntries = workspaceState.previewConsoleEntries,
+                    onToggleJavaScript = { enabled ->
+                        scope.launch {
+                            container.settingsRepository.updateSettings { it.copy(previewJavaScriptEnabled = enabled) }
+                        }
+                    },
+                    onConsoleLog = workspaceVm::addPreviewConsoleLog,
+                    onClearConsole = workspaceVm::clearPreviewConsole,
+                    onBack = { navController.popBackStack() }
+                )
+            }
+
+            composable<SettingsRoute> {
+                SettingsScreen(
+                    settings = settings,
+                    onUpdateSettings = { transform ->
+                        scope.launch { container.settingsRepository.updateSettings(transform) }
+                    },
+                    onNavigateAccounts = { navController.navigate(GitAccountsRoute) },
+                    onNavigateLsp = { navController.navigate(LspManagerRoute) },
+                    onNavigateLinux = { navController.navigate(LinuxModuleRoute) },
+                    onNavigateBackup = { navController.navigate(BackupRestoreRoute) },
+                    onBack = { navController.popBackStack() }
+                )
+            }
+
+            composable<BackupRestoreRoute> {
+                BackupRestoreScreen(
+                    activeProject = workspaceState.activeProject,
+                    workspaceRootDir = container.internalWorkspaceManager.getWorkspacesRoot(settings.defaultWorkspaceSubdir),
+                    zipBackupManager = container.zipBackupManager,
+                    onProjectRestored = { restored ->
+                        workspaceVm.refreshProjects()
+                        workspaceVm.switchProject(restored, openDefaultFile = true)
+                    },
+                    onBack = { navController.popBackStack() }
+                )
+            }
+
+            composable<LspManagerRoute> {
+                LspManagerScreen(
+                    configs = lspConfigs,
+                    storageUsedBytes = container.lspManager.getModuleStorageBytes(),
+                    onToggleServer = { lang, enabled ->
+                        scope.launch { container.lspManager.toggleServer(lang, enabled, lspConfigs) }
+                    },
+                    onUpdateCommand = { lang, cmd ->
+                        scope.launch { container.lspManager.updateCommand(lang, cmd, lspConfigs) }
+                    },
+                    onBack = { navController.popBackStack() }
+                )
+            }
+
+            composable<LinuxModuleRoute> {
+                LinuxModuleScreen(
+                    state = linuxState,
+                    onSetConsent = { granted ->
+                        scope.launch { container.linuxRuntimeManager.setRuntimeConsent(granted, linuxState) }
+                    },
+                    onClearStorage = {
+                        scope.launch { container.linuxRuntimeManager.clearOptionalRuntimeStorage(linuxState) }
+                    },
+                    onBack = { navController.popBackStack() }
+                )
+            }
+        }
+    }
+}

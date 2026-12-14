@@ -1,0 +1,482 @@
+package com.example.feature.accounts
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.core.model.GitAccount
+import com.example.core.model.GitProvider
+import com.example.core.model.ProjectWorkspace
+import com.example.core.model.RemoteRepoInfo
+import com.example.network.GitProviderClient
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun RepositoryManagerScreen(
+    uiState: AccountsAndReposUiState,
+    accounts: List<GitAccount>,
+    localProjects: List<ProjectWorkspace>,
+    activeProject: ProjectWorkspace?,
+    activeRemoteUrl: String?,
+    activeBranch: String?,
+    onBack: () -> Unit,
+    onSwitchLocalProject: (ProjectWorkspace) -> Unit,
+    onSelectAccount: (GitAccount) -> Unit,
+    onLoadRepos: (GitAccount) -> Unit,
+    onCreateRemoteRepo: (GitAccount, String, String, Boolean) -> Unit,
+    onOpenCloneScreen: (String?, String?) -> Unit,
+    onLoadWorkflows: (GitAccount, String) -> Unit,
+    onDispatchWorkflow: (GitAccount, String, Long, String) -> Unit,
+    onNavigateAccounts: () -> Unit,
+    onClearMessages: () -> Unit
+) {
+    var showCreateRepoDialog by remember { mutableStateOf(false) }
+    val selectedAccount = accounts.firstOrNull { it.id == uiState.selectedAccountId }
+        ?: accounts.firstOrNull { it.isDefault }
+        ?: accounts.firstOrNull()
+
+    LaunchedEffect(selectedAccount?.id) {
+        if (selectedAccount != null && uiState.remoteRepos.isEmpty()) {
+            onLoadRepos(selectedAccount)
+        }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                title = { Text("Repository Manager") },
+                actions = {
+                    IconButton(onClick = { onOpenCloneScreen(null, selectedAccount?.id) }, modifier = Modifier.testTag("open_clone_btn")) {
+                        Icon(Icons.Default.CloudDownload, contentDescription = "Clone repository")
+                    }
+                }
+            )
+        }
+    ) { innerPadding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            if (uiState.isBusy) {
+                item {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    Text(uiState.busyMessage, style = MaterialTheme.typography.labelSmall)
+                }
+            }
+
+            (uiState.errorMessage ?: uiState.feedbackMessage)?.let { msg ->
+                item {
+                    val isErr = uiState.errorMessage != null
+                    Surface(
+                        color = if (isErr) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primaryContainer,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(msg, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                            TextButton(onClick = onClearMessages) { Text("OK") }
+                        }
+                    }
+                }
+            }
+
+            // Local Projects Switcher
+            item {
+                Text("Local Workspaces (${localProjects.size})", style = MaterialTheme.typography.titleSmall)
+            }
+            items(localProjects, key = { "local_${it.id}" }) { proj ->
+                val isCurrent = proj.id == activeProject?.id
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (isCurrent) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer
+                    ),
+                    modifier = Modifier.fillMaxWidth().clickable { onSwitchLocalProject(proj) }
+                ) {
+                    Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Folder, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(proj.name, style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                if (proj.isGitRepo) "Git repository" else if (proj.isExternalSaf) "External SAF" else "Local project",
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                        if (isCurrent) {
+                            Text("ACTIVE", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                        }
+                    }
+                }
+            }
+
+            // GitHub Actions Section for current GitHub remote
+            val githubOwnerRepo = activeRemoteUrl?.let { GitProviderClient.extractGitHubOwnerRepo(it) }
+            val githubAccount = accounts.firstOrNull { it.provider == GitProvider.GITHUB }
+            if (githubOwnerRepo != null && githubAccount != null) {
+                item {
+                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
+                        Column(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("GitHub Actions ($githubOwnerRepo)", style = MaterialTheme.typography.titleSmall)
+                                OutlinedButton(onClick = { onLoadWorkflows(githubAccount, githubOwnerRepo) }) {
+                                    Text("Load Workflows")
+                                }
+                            }
+                            uiState.workflows.forEach { wf ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(wf.name, style = MaterialTheme.typography.bodyMedium)
+                                        Text(
+                                            "Last run: ${wf.latestRunConclusion ?: wf.latestRunStatus ?: wf.state}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    TextButton(onClick = {
+                                        onDispatchWorkflow(
+                                            githubAccount,
+                                            githubOwnerRepo,
+                                            wf.id,
+                                            activeBranch?.takeIf { it.isNotBlank() } ?: "main"
+                                        )
+                                    }) {
+                                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Text("Run")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Provider Remote Repositories
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Remote Repositories", style = MaterialTheme.typography.titleSmall)
+                    Row {
+                        if (selectedAccount != null && selectedAccount.provider != GitProvider.GENERIC_HTTPS) {
+                            IconButton(onClick = { showCreateRepoDialog = true }) {
+                                Icon(Icons.Default.Add, contentDescription = "Create remote repository")
+                            }
+                            IconButton(onClick = { onLoadRepos(selectedAccount) }) {
+                                Icon(Icons.Default.Refresh, contentDescription = "Refresh repositories")
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (accounts.isEmpty()) {
+                item {
+                    OutlinedButton(onClick = onNavigateAccounts, modifier = Modifier.fillMaxWidth()) {
+                        Text("Add GitHub / GitLab / Bitbucket Account")
+                    }
+                }
+            } else {
+                item {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        accounts.forEach { acc ->
+                            FilterChip(
+                                selected = acc.id == selectedAccount?.id,
+                                onClick = {
+                                    onSelectAccount(acc)
+                                    onLoadRepos(acc)
+                                },
+                                label = { Text(acc.label) }
+                            )
+                        }
+                    }
+                }
+                items(uiState.remoteRepos, key = { it.id }) { repo ->
+                    RemoteRepoCard(
+                        repo = repo,
+                        onClone = { onOpenCloneScreen(repo.cloneUrl, selectedAccount?.id) }
+                    )
+                }
+            }
+        }
+    }
+
+    if (showCreateRepoDialog && selectedAccount != null) {
+        CreateRemoteRepoDialog(
+            providerName = selectedAccount.provider.displayName,
+            onDismiss = { showCreateRepoDialog = false },
+            onCreate = { name, desc, isPriv ->
+                showCreateRepoDialog = false
+                onCreateRemoteRepo(selectedAccount, name, desc, isPriv)
+            }
+        )
+    }
+}
+
+@Composable
+private fun RemoteRepoCard(
+    repo: RemoteRepoInfo,
+    onClone: () -> Unit
+) {
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(repo.fullName, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (repo.description.isNotBlank()) {
+                    Text(repo.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2)
+                }
+                Text(
+                    "${if (repo.isPrivate) "Private" else "Public"} · ${repo.defaultBranch}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            OutlinedButton(onClick = onClone) {
+                Text("Clone")
+            }
+        }
+    }
+}
+
+@Composable
+private fun CreateRemoteRepoDialog(
+    providerName: String,
+    onDismiss: () -> Unit,
+    onCreate: (String, String, Boolean) -> Unit
+) {
+    var name by remember { mutableStateOf("") }
+    var desc by remember { mutableStateOf("") }
+    var isPrivate by remember { mutableStateOf(true) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Create $providerName Repository") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Repository name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = desc,
+                    onValueChange = { desc = it },
+                    label = { Text("Description (optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = isPrivate, onCheckedChange = { isPrivate = it })
+                    Text("Private repository", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onCreate(name, desc, isPrivate) },
+                enabled = name.isNotBlank()
+            ) { Text("Create") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun CloneRepositoryScreen(
+    initialUrl: String,
+    initialAccountId: String?,
+    workspaceDirDisplay: String,
+    accounts: List<GitAccount>,
+    uiState: AccountsAndReposUiState,
+    onBack: () -> Unit,
+    onClone: (url: String, folderName: String, accountId: String?) -> Unit,
+    onCancelClone: () -> Unit,
+    onOpenAccounts: () -> Unit
+) {
+    var repoUrl by remember(initialUrl) { mutableStateOf(initialUrl) }
+    var folderName by remember(initialUrl) {
+        mutableStateOf(
+            initialUrl.substringAfterLast('/').removeSuffix(".git")
+        )
+    }
+    var selectedAccountId by remember(initialAccountId) { mutableStateOf(initialAccountId) }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                title = { Text("Clone Repository") }
+            )
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            OutlinedTextField(
+                value = repoUrl,
+                onValueChange = {
+                    repoUrl = it
+                    if (folderName.isBlank()) {
+                        folderName = it.substringAfterLast('/').removeSuffix(".git")
+                    }
+                },
+                label = { Text("HTTPS Repository URL (no tokens in URL)") },
+                placeholder = { Text("https://github.com/owner/repo.git") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().testTag("clone_url_input")
+            )
+
+            OutlinedTextField(
+                value = folderName,
+                onValueChange = { folderName = it },
+                label = { Text("Repository folder name") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().testTag("clone_folder_input")
+            )
+
+            Text(
+                text = "Local destination: $workspaceDirDisplay/${folderName.ifBlank { "<repo>" }}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Authentication Account", style = MaterialTheme.typography.titleSmall)
+                TextButton(onClick = onOpenAccounts) { Text("Accounts") }
+            }
+
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = selectedAccountId == null,
+                    onClick = { selectedAccountId = null },
+                    label = { Text("Public / Anonymous") }
+                )
+                accounts.forEach { acc ->
+                    FilterChip(
+                        selected = selectedAccountId == acc.id,
+                        onClick = { selectedAccountId = acc.id },
+                        label = { Text(acc.label) }
+                    )
+                }
+            }
+
+            if (uiState.isCloning) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                Text(uiState.cloneProgressText.ifBlank { "Cloning..." }, style = MaterialTheme.typography.labelSmall)
+                OutlinedButton(onClick = onCancelClone, modifier = Modifier.fillMaxWidth()) {
+                    Text("Cancel Clone")
+                }
+            } else {
+                Button(
+                    onClick = { onClone(repoUrl, folderName, selectedAccountId) },
+                    enabled = repoUrl.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth().testTag("execute_clone_btn")
+                ) {
+                    Icon(Icons.Default.CloudDownload, contentDescription = null)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Clone Repository")
+                }
+            }
+
+            uiState.errorMessage?.let { err ->
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(err, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(12.dp))
+                }
+            }
+        }
+    }
+}

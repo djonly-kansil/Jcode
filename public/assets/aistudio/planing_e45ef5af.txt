@@ -1,0 +1,1099 @@
+MASTER PROMPT — JCODE ANDROID IDE
+
+1. ROLE AND PROJECT OBJECTIVE
+
+Act as a senior Android engineer, Kotlin architect, mobile IDE developer, Git systems engineer, and UI/UX designer.
+
+Build a complete native Android application named JCode.
+
+JCode is a lightweight mobile Integrated Development Environment (IDE), inspired by SPCK Editor, designed for Android smartphones.
+
+The application must allow users to:
+
+Create and edit programming projects.
+
+Write code in multiple programming languages.
+
+Manage files and directories.
+
+Clone and manage Git repositories.
+
+Perform Git operations without using terminal commands.
+
+Connect GitHub, GitLab, Bitbucket, and compatible Git providers.
+
+Preview HTML, CSS, and JavaScript projects.
+
+Use an integrated terminal.
+
+Access optional advanced development modules.
+
+This must be a real Android application, not a website, PWA, React application, or simulated IDE.
+
+2. DEVELOPMENT ENVIRONMENT
+
+Use the following mandatory technology stack:
+
+Native Android.
+
+Kotlin.
+
+Jetpack Compose.
+
+Material 3.
+
+Android minimum SDK: API 31 (Android 12).
+
+Current stable Android compile SDK.
+
+Latest compatible stable Android Gradle Plugin.
+
+Latest compatible stable Gradle Wrapper.
+
+Compatible stable JDK selected according to the chosen AGP requirements.
+
+AndroidX libraries.
+
+Coroutines and Flow.
+
+ViewModel architecture.
+
+Repository pattern.
+
+Dependency injection using a lightweight approach.
+
+Do not use deprecated Android APIs.
+
+Do not select incompatible versions of Kotlin, Gradle, AGP, or JDK.
+
+Use stable releases rather than alpha, beta, or experimental releases.
+
+Maintain reproducible Gradle builds.
+
+3. APPLICATION ARCHITECTURE
+
+Use modular architecture with clear separation of concerns.
+
+Suggested structure:
+
+app/ core/ common/ database/ security/ storage/ network/ ui/ feature/ explorer/ editor/ git/ github/ credentials/ terminal/ preview/ settings/ project/ modules/ lsp/ linux-terminal/
+
+The modules for LSP and Linux Terminal must be optional and must not increase the initial application footprint unnecessarily.
+
+Keep the architecture extensible.
+
+Avoid unnecessary abstraction and excessive dependencies.
+
+4. USER INTERFACE
+
+Design the application inspired by SPCK Editor.
+
+The interface must be optimized for portrait Android smartphones.
+
+Main interface requirements:
+
+Project explorer sidebar.
+
+Code editor as the primary workspace.
+
+Multiple editor tabs.
+
+Bottom panel that can be opened and hidden.
+
+Integrated Git source control panel.
+
+Integrated terminal panel.
+
+Responsive layout for different screen sizes.
+
+Dark theme.
+
+Light theme.
+
+Follow system theme.
+
+Consistent typography and spacing.
+
+Smooth navigation.
+
+Minimal unnecessary animations.
+
+Do not make the application look like a desktop IDE compressed onto a phone.
+
+Use mobile-first interaction patterns.
+
+Provide a clean and professional interface.
+
+5. FILE EXPLORER
+
+Implement a functional file manager.
+
+Features:
+
+Create files.
+
+Create folders.
+
+Rename files.
+
+Rename folders.
+
+Delete files.
+
+Delete folders.
+
+Copy and paste.
+
+Move files.
+
+Multi-selection.
+
+File search.
+
+File type icons.
+
+File size information.
+
+Recently opened files.
+
+Project switching.
+
+Internal project workspace.
+
+External folder selection through Android Storage Access Framework.
+
+Support Android scoped storage.
+
+Do not request unrestricted storage permissions unnecessarily.
+
+Support Git repositories inside the internal workspace.
+
+For external workspaces, implement a reliable document-provider-compatible storage strategy.
+
+6. CODE EDITOR
+
+Use CodeMirror 6 as the embedded editor engine inside a locally hosted Android WebView.
+
+Bundle all required editor assets locally.
+
+Do not depend on an external CDN to load the editor.
+
+The native Kotlin layer must communicate with the editor through a controlled JavaScript bridge.
+
+Support:
+
+Syntax highlighting.
+
+Line numbers.
+
+Auto indentation.
+
+Automatic bracket closing.
+
+Bracket matching.
+
+Code folding.
+
+Autocomplete.
+
+Find.
+
+Replace.
+
+Multiple tabs.
+
+Undo.
+
+Redo.
+
+Word wrap.
+
+Font size adjustment.
+
+Cursor position display.
+
+Selection management.
+
+Basic snippets.
+
+Editor settings.
+
+Optional minimap.
+
+Provide a functional minimap that can be disabled on low-memory devices.
+
+Supported languages
+
+HTML, CSS, JavaScript, TypeScript, JSON, XML, Markdown, Python, PHP, Java, Kotlin, C, C++, SQL, YAML, and Bash.
+
+Use appropriate CodeMirror language extensions.
+
+Implement basic autocomplete locally.
+
+Provide optional Language Server Protocol integration as an independently loadable advanced module.
+
+Do not claim full IntelliSense or professional linting unless the actual language server and diagnostics are implemented.
+
+7. GIT ENGINE
+
+Use JGit for local Git operations.
+
+Implement actual Git functionality.
+
+Required operations:
+
+Clone.
+
+Init.
+
+Status.
+
+Add.
+
+Remove.
+
+Commit.
+
+Fetch.
+
+Pull.
+
+Push.
+
+Branch.
+
+Checkout.
+
+Merge.
+
+Stash.
+
+Diff.
+
+Log.
+
+Remote management.
+
+Tag management where practical.
+
+Implement proper error handling.
+
+Never simulate successful Git operations.
+
+Source Control Interface
+
+Create a dedicated Source Control screen.
+
+It must display:
+
+Current repository.
+
+Current branch.
+
+Current remote.
+
+Modified files.
+
+Added files.
+
+Deleted files.
+
+Untracked files.
+
+Staged files.
+
+Unstaged files.
+
+Incoming changes.
+
+Outgoing commits.
+
+Automatically detect file changes using Git status.
+
+Refresh status after editing and saving files.
+
+Use debounced background status checks instead of continuously scanning the entire project.
+
+Commit Interface
+
+Create a dedicated commit screen.
+
+Features:
+
+Commit message input.
+
+File selection.
+
+Stage all.
+
+Unstage all.
+
+Stage individual files.
+
+Unstage individual files.
+
+View changes before committing.
+
+Commit selected changes.
+
+Commit confirmation.
+
+Commit result notification.
+
+Disable the commit action if there are no staged changes.
+
+Do not automatically commit files without explicit user confirmation.
+
+Push Interface
+
+Create a dedicated push screen.
+
+Features:
+
+Display current branch.
+
+Display remote branch.
+
+Display outgoing commits.
+
+Push button.
+
+Progress indicator.
+
+Success and failure notifications.
+
+Authentication error handling.
+
+Non-fast-forward error handling.
+
+Pull Interface
+
+Create a dedicated pull screen.
+
+Features:
+
+Fetch remote information.
+
+Display incoming changes.
+
+Display affected files.
+
+Pull button.
+
+Merge conflict detection.
+
+Conflict resolution interface.
+
+Never silently overwrite local changes.
+
+Fetch Interface
+
+Provide a dedicated fetch operation.
+
+Display updated remote-tracking branches and incoming commit information.
+
+Branch Manager
+
+Provide:
+
+Branch list.
+
+Create branch.
+
+Rename branch.
+
+Delete branch.
+
+Checkout branch.
+
+Merge branch.
+
+Current branch indicator.
+
+Prevent unsafe branch operations when there are uncommitted changes.
+
+Git History
+
+Display:
+
+Commit hash.
+
+Author.
+
+Commit message.
+
+Date.
+
+Branch information.
+
+Provide commit detail and file diff views.
+
+Diff Viewer
+
+Create a dedicated Git diff viewer.
+
+Display additions and deletions with clear visual differentiation.
+
+Support side-by-side or unified diff presentation depending on screen width.
+
+8. GIT PROVIDER AND CREDENTIAL MANAGER
+
+Build a provider-independent authentication architecture.
+
+Support:
+
+GitHub.
+
+GitLab.
+
+Bitbucket.
+
+Generic HTTPS Git repositories.
+
+Create a dedicated screen named:
+
+Git Accounts & Credentials.
+
+Features:
+
+Add account.
+
+Select provider.
+
+Username.
+
+Personal Access Token.
+
+OAuth authentication when supported.
+
+Verify connection.
+
+Set default account.
+
+Edit credentials.
+
+Remove credentials.
+
+Account status.
+
+Remote-specific credential selection.
+
+GitHub
+
+Support:
+
+GitHub OAuth Device Flow.
+
+GitHub Personal Access Token.
+
+GitHub repository listing.
+
+GitHub repository creation.
+
+GitHub Actions workflow information.
+
+GitHub Actions workflow execution where authorized.
+
+Use official GitHub authentication endpoints.
+
+Never embed a confidential OAuth client secret in the APK.
+
+Never store tokens in plaintext.
+
+GitLab
+
+Support GitLab Personal Access Tokens and repository integration through official GitLab APIs.
+
+Bitbucket
+
+Implement authentication according to the currently supported Bitbucket authentication mechanisms.
+
+Do not assume GitHub authentication works with other providers.
+
+Get Access Token
+
+Every supported provider must have a Get Access Token action.
+
+Open the appropriate official token settings page in the external browser.
+
+Provide instructions explaining how users can create a token and return to JCode.
+
+Use the least-privilege permissions necessary.
+
+Credential Security
+
+Use Android Keystore-backed encryption.
+
+Store credentials in encrypted local storage.
+
+Never expose tokens through:
+
+Logs.
+
+Terminal output.
+
+Git remote URLs.
+
+Exception messages.
+
+Project configuration files.
+
+Debug notifications.
+
+Support credential revocation and removal.
+
+9. REPOSITORY MANAGER
+
+Create a dedicated repository manager.
+
+Features:
+
+Clone repository using HTTPS.
+
+Clone repository using SSH as an optional extension.
+
+List GitHub repositories.
+
+List GitLab repositories.
+
+List Bitbucket repositories.
+
+Create repositories where supported.
+
+Open existing repositories.
+
+Switch repositories.
+
+View remote URLs.
+
+Add remote.
+
+Remove remote.
+
+Change remote URL.
+
+The clone screen must include:
+
+Repository URL.
+
+Authentication account selection.
+
+Local destination.
+
+Repository name.
+
+Clone progress.
+
+Cancel operation.
+
+Error details.
+
+Do not embed access tokens into repository URLs.
+
+10. INTEGRATED TERMINAL
+
+Implement an integrated terminal with an internal command engine.
+
+The default terminal must be lightweight.
+
+Provide native command integrations for supported Git operations.
+
+Do not falsely advertise a full Linux shell.
+
+Create a command execution abstraction so additional runtimes can be added.
+
+Optional Linux terminal integration may be implemented as a separate module.
+
+Optional Linux module requirements:
+
+Install on demand.
+
+Separate storage management.
+
+Explicit permission and installation process.
+
+No requirement for root access.
+
+No impact on the default lightweight installation.
+
+Do not bundle a complete Linux distribution into the main APK.
+
+11. OPTIONAL LANGUAGE SERVICES
+
+Provide an extensible LSP integration architecture.
+
+LSP must be optional.
+
+Support adding language servers for supported languages where Android-compatible runtime binaries are available.
+
+Provide a language-server manager.
+
+Features:
+
+Install optional language server.
+
+Enable or disable language server.
+
+Configure language server.
+
+Display diagnostics.
+
+Display code completion.
+
+Display hover information.
+
+Display document symbols.
+
+Do not pretend that a language server is available when it has not been installed.
+
+12. WEB PREVIEW
+
+Implement an HTML/CSS/JavaScript preview feature.
+
+Use Android WebView.
+
+Features:
+
+Preview local HTML files.
+
+Preview project entry points.
+
+Reload.
+
+Refresh after saving.
+
+Portrait and landscape support.
+
+Console error reporting where practical.
+
+JavaScript enable/disable setting.
+
+Keep preview isolated from sensitive application credentials.
+
+Do not expose credential-related JavaScript interfaces to project content.
+
+13. SETTINGS
+
+Provide settings for:
+
+Theme.
+
+Editor font size.
+
+Editor font family.
+
+Tab size.
+
+Word wrap.
+
+Line numbers.
+
+Minimap.
+
+Auto-save.
+
+Auto-close brackets.
+
+Autocomplete.
+
+Default project directory.
+
+Terminal settings.
+
+Git identity.
+
+Git accounts.
+
+Language services.
+
+Backup.
+
+Application information.
+
+Git user.name and user.email must be configurable independently from GitHub authentication.
+
+14. BACKUP AND RESTORE
+
+Implement project backup and restoration.
+
+Features:
+
+Export project.
+
+Import project.
+
+Backup project as ZIP.
+
+Restore project.
+
+Exclude sensitive credentials.
+
+Preserve project structure.
+
+Never include authentication tokens in project backups.
+
+15. PERFORMANCE REQUIREMENTS
+
+JCode must remain lightweight.
+
+Performance is a major design requirement.
+
+Implement:
+
+Lazy loading.
+
+Background I/O.
+
+Coroutines.
+
+Debounced file scanning.
+
+Efficient file tree rendering.
+
+Editor WebView reuse where appropriate.
+
+Minimal unnecessary dependencies.
+
+Optional modules.
+
+Memory-conscious caching.
+
+Proper WebView lifecycle management.
+
+Cancellation of background jobs.
+
+Efficient large-file handling.
+
+Avoid loading all project files into memory.
+
+Avoid running Git status scans continuously.
+
+Do not bundle language compilers or Linux runtimes into the base APK.
+
+Optimize startup time.
+
+Ensure the application remains usable on Android 12 devices with limited RAM.
+
+16. GITHUB ACTIONS BUILD SYSTEM
+
+The project MUST include a working GitHub Actions workflow.
+
+Create:
+
+.github/workflows/android-build.yml
+
+The workflow must:
+
+Checkout the repository.
+
+Install the compatible JDK.
+
+Install Android SDK components.
+
+Configure Gradle caching.
+
+Set up Gradle Wrapper.
+
+Decode the signing keystore from GitHub Secrets.
+
+Build the signed release APK.
+
+Verify the generated APK.
+
+Upload the APK as a GitHub Actions artifact.
+
+Existing GitHub Secrets
+
+The user already has these secrets configured:
+
+ALIAS
+
+PASSWORD
+
+KEYSTORE_PASSWORD
+
+KEYSTORE_BASE64
+
+Use these exact secret names.
+
+Assume:
+
+ALIAS = signing key alias.
+
+PASSWORD = signing key password.
+
+KEYSTORE_PASSWORD = keystore store password.
+
+KEYSTORE_BASE64 = Base64-encoded keystore file.
+
+Map these values correctly to Android signing configuration.
+
+Do not generate a new keystore.
+
+Do not require the user to provide signing credentials again.
+
+Do not print any secret values in build logs.
+
+Do not commit keystore files into the repository.
+
+Use a temporary keystore file during the workflow and clean it up after the build.
+
+Build the release APK only.
+
+Output artifact:
+
+JCode-release.apk
+
+Provide an optional debug APK workflow if useful, but do not make it the default release output.
+
+Ensure the APK is signed and installable.
+
+17. BUILD AND DEVELOPMENT RULES
+
+Build the application incrementally.
+
+Do not generate an enormous collection of placeholder files.
+
+Do not use fake data to simulate completed features.
+
+Do not create buttons that do nothing.
+
+Do not display success messages when an operation has failed.
+
+Every visible action must have a real implementation or be clearly marked as unavailable.
+
+If a feature requires an optional module, display an installation or enablement interface.
+
+Use appropriate error messages.
+
+Provide loading indicators for long-running operations.
+
+Use confirmation dialogs for destructive actions.
+
+Handle network failures and authentication failures.
+
+Do not silently discard unsaved changes.
+
+18. TESTING
+
+Create tests for:
+
+File operations.
+
+Editor state management.
+
+Git status.
+
+Git commit.
+
+Git branch.
+
+Git diff.
+
+Credential encryption.
+
+Authentication handling.
+
+Repository cloning.
+
+Push and pull error handling.
+
+Storage permissions.
+
+Project backup and restoration.
+
+Verify that the application builds successfully using GitHub Actions.
+
+Fix compilation errors before declaring the project complete.
+
+19. IMPLEMENTATION PRIORITIES
+
+Build in these phases:
+
+PHASE 1:
+
+Native Android project.
+
+Compose interface.
+
+Navigation.
+
+Theme.
+
+Project explorer.
+
+File operations.
+
+PHASE 2:
+
+CodeMirror integration.
+
+Editor tabs.
+
+Syntax highlighting.
+
+Autocomplete.
+
+Find and replace.
+
+Editor settings.
+
+PHASE 3:
+
+JGit integration.
+
+Repository initialization.
+
+Git status.
+
+Stage and unstage.
+
+Commit.
+
+Diff.
+
+Log.
+
+PHASE 4:
+
+GitHub authentication.
+
+GitLab authentication.
+
+Credential manager.
+
+Repository cloning.
+
+Fetch.
+
+Pull.
+
+Push.
+
+Branch management.
+
+PHASE 5:
+
+Integrated terminal.
+
+Web preview.
+
+Project backup.
+
+Settings.
+
+PHASE 6:
+
+Optional LSP architecture.
+
+Optional Linux terminal architecture.
+
+Performance optimization.
+
+Security audit.
+
+Testing.
+
+PHASE 7:
+
+Final release configuration.
+
+GitHub Actions workflow.
+
+Signed release APK.
+
+Build verification.
+
+Do not skip earlier phases when later phases depend on them.
+
+20. FINAL ACCEPTANCE CRITERIA
+
+JCode is considered complete only when:
+
+It builds as a native Android APK.
+
+It installs on Android 12 or later.
+
+It can create and edit real project files.
+
+It supports the specified programming languages.
+
+It can open multiple editor tabs.
+
+It detects actual Git file changes.
+
+It can stage and commit files.
+
+It can clone real Git repositories.
+
+It can fetch, pull, and push.
+
+It can manage branches.
+
+It can authenticate with supported Git providers.
+
+It protects credentials.
+
+It provides an integrated terminal.
+
+It previews local web projects.
+
+It supports backup and restore.
+
+It has functional dark and light themes.
+
+It builds a signed release APK through GitHub Actions.
+
+The final application must be functional, stable, secure, and optimized for mobile devices.
+
+21. IMPORTANT INSTRUCTIONS FOR AI STUDIO
+
+You must create a complete native Android Gradle project.
+
+Do not substitute it with a React, Next.js, Vite, or browser-based application.
+
+Do not merely provide code snippets or architectural explanations.
+
+Create the actual project files.
+
+Maintain a consistent project structure and ensure all dependencies are correctly configured.
+
+If the entire application cannot be completed in one generation, work incrementally while preserving the existing project files.
+
+Do not overwrite working implementations when adding new features.
+
+After every implementation phase:
+
+Check project structure.
+
+Check imports.
+
+Check dependency compatibility.
+
+Check Kotlin compilation.
+
+Check Gradle configuration.
+
+Check Android manifest.
+
+Check GitHub Actions configuration.
+
+If a feature cannot be implemented reliably, explain the limitation and provide a proper extension point rather than creating a fake implementation.
+
+The user works entirely from an Android phone and does not have access to a PC.
+
+The project will be maintained through GitHub and built using GitHub Actions.
+
+Prioritize reliable code, low resource consumption, mobile usability, and maintainability over unnecessary visual effects or excessive features.
+
+PROJECT NAME: JCode
+
+PLATFORM: Native Android
+
+MINIMUM ANDROID: Android 12 / API 31
+
+BUILD OUTPUT: Signed Release APK
+
+BUILD ENVIRONMENT: GitHub Actions
+
+Begin by creating the project architecture and Phase 1. Then continue incrementally until all acceptance criteria are satisfied.

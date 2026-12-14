@@ -1,0 +1,806 @@
+package com.example.feature.workspace
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.AccountTree
+import androidx.compose.material.icons.filled.Backup
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.PermanentNavigationDrawer
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberDrawerState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.core.common.CodeLanguage
+import com.example.core.model.EditorTab
+import com.example.core.model.FileNode
+import com.example.core.model.GitStatusSnapshot
+import com.example.core.model.IdeSettings
+import com.example.core.model.LinuxModuleState
+import com.example.core.model.LspInstallStatus
+import com.example.core.model.LspServerConfig
+import com.example.core.model.ProjectWorkspace
+import com.example.core.model.TerminalLineKind
+import com.example.feature.editor.CodeMirrorController
+import com.example.feature.editor.CodeMirrorEditorView
+import com.example.feature.editor.EditorTabStrip
+import com.example.feature.editor.FindReplaceBar
+import com.example.feature.editor.QuickSymbolBar
+import com.example.storage.InternalWorkspaceManager
+import com.example.ui.theme.AppThemeMode
+import com.example.ui.theme.JetBrainsMono
+import com.example.ui.theme.LocalJCodeColors
+import kotlinx.coroutines.launch
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun IdeWorkspaceScreen(
+    uiState: IdeWorkspaceUiState,
+    settings: IdeSettings,
+    gitStatus: GitStatusSnapshot,
+    recentFiles: List<String>,
+    lspConfigs: List<LspServerConfig>,
+    linuxState: LinuxModuleState,
+    onSelectProject: (ProjectWorkspace) -> Unit,
+    onCreateProject: (String, InternalWorkspaceManager.ProjectTemplate) -> Unit,
+    onOpenSafFolderPicker: () -> Unit,
+    onImportSafToInternal: () -> Unit,
+    onToggleFolder: (FileNode) -> Unit,
+    onOpenFile: (FileNode) -> Unit,
+    onOpenRecentPath: (String) -> Unit,
+    onCreateFile: (String, String) -> Unit,
+    onCreateFolder: (String, String) -> Unit,
+    onRenameNode: (FileNode, String) -> Unit,
+    onDeleteNodes: (List<FileNode>) -> Unit,
+    onSetClipboard: (FileNode, Boolean) -> Unit,
+    onPasteInto: (String) -> Unit,
+    onToggleMultiSelect: (FileNode?) -> Unit,
+    onToggleNodeSelect: (String) -> Unit,
+    onSearchChange: (String) -> Unit,
+    onRefreshExplorer: () -> Unit,
+    onSelectTab: (String) -> Unit,
+    onCloseTabConfirmed: (String) -> Unit,
+    onEditorContentChanged: (String, String, Int, Int) -> Unit,
+    onEditorCursorChanged: (String, Int, Int, Int) -> Unit,
+    onSaveActiveTab: () -> Unit,
+    onToggleFindBar: () -> Unit,
+    onUpdateFindParams: (String, String, Boolean) -> Unit,
+    onToggleBottomPanel: (BottomPanelTab?) -> Unit,
+    onRunTerminalCommand: (String) -> Unit,
+    onClearPreviewConsole: () -> Unit,
+    onClearBanners: () -> Unit,
+    onNavigateSourceControl: () -> Unit,
+    onNavigateRepositories: () -> Unit,
+    onNavigateGitAccounts: () -> Unit,
+    onNavigatePreview: () -> Unit,
+    onNavigateSettings: () -> Unit,
+    onNavigateBackup: () -> Unit,
+    onNavigateLspManager: () -> Unit,
+    onNavigateLinuxModule: () -> Unit
+) {
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    val scope = rememberCoroutineScope()
+    val cmController = remember { CodeMirrorController() }
+    var tabPendingClose by remember { mutableStateOf<EditorTab?>(null) }
+    var overflowOpen by remember { mutableStateOf(false) }
+
+    val isDark = when (settings.themeMode) {
+        AppThemeMode.DARK -> true
+        AppThemeMode.LIGHT -> false
+        AppThemeMode.SYSTEM -> isSystemInDarkTheme()
+    }
+
+    val drawerBody: @Composable () -> Unit = {
+        ProjectExplorerDrawerContent(
+            uiState = uiState,
+            gitStatus = gitStatus,
+            recentFiles = recentFiles,
+            onSelectProject = { proj ->
+                onSelectProject(proj)
+                scope.launch { drawerState.close() }
+            },
+            onCreateProject = { name, tpl ->
+                onCreateProject(name, tpl)
+                scope.launch { drawerState.close() }
+            },
+            onOpenSafFolderPicker = onOpenSafFolderPicker,
+            onImportSafToInternal = onImportSafToInternal,
+            onToggleFolder = onToggleFolder,
+            onOpenFile = { node ->
+                onOpenFile(node)
+                scope.launch { drawerState.close() }
+            },
+            onOpenRecentPath = { path ->
+                onOpenRecentPath(path)
+                scope.launch { drawerState.close() }
+            },
+            onCreateFile = onCreateFile,
+            onCreateFolder = onCreateFolder,
+            onRenameNode = onRenameNode,
+            onDeleteNodes = onDeleteNodes,
+            onSetClipboard = onSetClipboard,
+            onPasteInto = onPasteInto,
+            onToggleMultiSelect = onToggleMultiSelect,
+            onToggleNodeSelect = onToggleNodeSelect,
+            onSearchChange = onSearchChange,
+            onRefresh = onRefreshExplorer
+        )
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val isExpandedScreen = maxWidth >= 840.dp
+
+        val mainContent: @Composable () -> Unit = {
+            Scaffold(
+                contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                topBar = {
+                    TopAppBar(
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = MaterialTheme.colorScheme.surface
+                        ),
+                        navigationIcon = {
+                            if (!isExpandedScreen) {
+                                IconButton(
+                                    onClick = { scope.launch { drawerState.open() } },
+                                    modifier = Modifier.testTag("open_explorer_btn")
+                                ) {
+                                    Icon(Icons.Default.Menu, contentDescription = "Open project explorer")
+                                }
+                            }
+                        },
+                        title = {
+                            Column {
+                                Text(
+                                    text = uiState.activeProject?.name ?: "JCode",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = if (gitStatus.isGitRepo) {
+                                        "branch: ${gitStatus.currentBranch}"
+                                    } else if (uiState.activeProject?.isExternalSaf == true) {
+                                        "SAF workspace"
+                                    } else {
+                                        "Local workspace"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1
+                                )
+                            }
+                        },
+                        actions = {
+                            val activeDirty = uiState.activeTab?.isDirty == true
+                            IconButton(
+                                onClick = onSaveActiveTab,
+                                enabled = uiState.activeTab != null,
+                                modifier = Modifier.testTag("save_file_btn")
+                            ) {
+                                Icon(
+                                    Icons.Default.Save,
+                                    contentDescription = "Save file",
+                                    tint = if (activeDirty) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            IconButton(
+                                onClick = onNavigatePreview,
+                                modifier = Modifier.testTag("open_preview_btn")
+                            ) {
+                                Icon(Icons.Default.PlayArrow, contentDescription = "Web Preview")
+                            }
+                            IconButton(
+                                onClick = onNavigateSourceControl,
+                                modifier = Modifier.testTag("open_source_control_btn")
+                            ) {
+                                BadgedBox(
+                                    badge = {
+                                        if (gitStatus.totalChangesCount > 0) {
+                                            Badge {
+                                                Text(gitStatus.totalChangesCount.toString())
+                                            }
+                                        }
+                                    }
+                                ) {
+                                    Icon(Icons.Default.AccountTree, contentDescription = "Source Control")
+                                }
+                            }
+                            IconButton(
+                                onClick = { onToggleBottomPanel(null) },
+                                modifier = Modifier.testTag("toggle_terminal_btn")
+                            ) {
+                                Icon(
+                                    Icons.Default.Terminal,
+                                    contentDescription = "Toggle bottom panel",
+                                    tint = if (uiState.isBottomPanelOpen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Box {
+                                IconButton(
+                                    onClick = { overflowOpen = true },
+                                    modifier = Modifier.testTag("workspace_more_btn")
+                                ) {
+                                    Icon(Icons.Default.MoreVert, contentDescription = "More options")
+                                }
+                                DropdownMenu(expanded = overflowOpen, onDismissRequest = { overflowOpen = false }) {
+                                    DropdownMenuItem(
+                                        leadingIcon = { Icon(Icons.Default.Storage, contentDescription = null) },
+                                        text = { Text("Repository Manager") },
+                                        onClick = { overflowOpen = false; onNavigateRepositories() }
+                                    )
+                                    DropdownMenuItem(
+                                        leadingIcon = { Icon(Icons.Default.Key, contentDescription = null) },
+                                        text = { Text("Git Accounts & Credentials") },
+                                        onClick = { overflowOpen = false; onNavigateGitAccounts() }
+                                    )
+                                    DropdownMenuItem(
+                                        leadingIcon = { Icon(Icons.Default.Backup, contentDescription = null) },
+                                        text = { Text("Backup & Restore") },
+                                        onClick = { overflowOpen = false; onNavigateBackup() }
+                                    )
+                                    DropdownMenuItem(
+                                        leadingIcon = { Icon(Icons.Default.Code, contentDescription = null) },
+                                        text = { Text("Language Services (LSP)") },
+                                        onClick = { overflowOpen = false; onNavigateLspManager() }
+                                    )
+                                    DropdownMenuItem(
+                                        leadingIcon = { Icon(Icons.Default.Terminal, contentDescription = null) },
+                                        text = { Text("Optional Linux Runtime") },
+                                        onClick = { overflowOpen = false; onNavigateLinuxModule() }
+                                    )
+                                    DropdownMenuItem(
+                                        leadingIcon = { Icon(Icons.Default.Settings, contentDescription = null) },
+                                        text = { Text("Settings") },
+                                        onClick = { overflowOpen = false; onNavigateSettings() }
+                                    )
+                                }
+                            }
+                        }
+                    )
+                }
+            ) { innerPadding ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                        .imePadding()
+                        .navigationBarsPadding()
+                ) {
+                    // Status / Error notification banner
+                    val bannerText = uiState.errorBanner ?: uiState.statusBanner
+                    val isErrorBanner = uiState.errorBanner != null
+                    AnimatedVisibility(visible = bannerText != null) {
+                        if (bannerText != null) {
+                            Surface(
+                                color = if (isErrorBanner) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primaryContainer,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = bannerText,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (isErrorBanner) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onPrimaryContainer,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(onClick = onClearBanners, modifier = Modifier.size(28.dp)) {
+                                        Icon(Icons.Default.Close, contentDescription = "Dismiss", modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Editor Tabs
+                    if (uiState.openTabs.isNotEmpty()) {
+                        EditorTabStrip(
+                            tabs = uiState.openTabs,
+                            activeTabId = uiState.activeTabId,
+                            onSelectTab = onSelectTab,
+                            onCloseTab = { tab ->
+                                if (tab.isDirty) {
+                                    tabPendingClose = tab
+                                } else {
+                                    cmController.closeTab(tab.tabId)
+                                    onCloseTabConfirmed(tab.tabId)
+                                }
+                            }
+                        )
+                    }
+
+                    // Find & Replace Bar
+                    FindReplaceBar(
+                        visible = uiState.findBarOpen && uiState.activeTab != null,
+                        query = uiState.findQuery,
+                        replace = uiState.replaceQuery,
+                        caseSensitive = uiState.findCaseSensitive,
+                        onParamsChanged = { q, r, cs ->
+                            onUpdateFindParams(q, r, cs)
+                            cmController.find(q, cs)
+                        },
+                        onFindNext = { cmController.findNext() },
+                        onFindPrev = { cmController.findPrev() },
+                        onReplaceOne = { cmController.replaceCurrent(uiState.findQuery, uiState.replaceQuery, uiState.findCaseSensitive) },
+                        onReplaceAll = { cmController.replaceAll(uiState.findQuery, uiState.replaceQuery, uiState.findCaseSensitive) },
+                        onClose = onToggleFindBar
+                    )
+
+                    // Main Code Editor or Empty Workspace State
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        val activeTab = uiState.activeTab
+                        if (activeTab == null) {
+                            EmptyEditorWelcomeState(
+                                projectName = uiState.activeProject?.name ?: "Workspace",
+                                onOpenExplorer = { scope.launch { drawerState.open() } },
+                                onOpenSourceControl = onNavigateSourceControl,
+                                onOpenRepositories = onNavigateRepositories
+                            )
+                        } else {
+                            CodeMirrorEditorView(
+                                activeTab = activeTab,
+                                settings = settings,
+                                isDarkTheme = isDark,
+                                controller = cmController,
+                                onContentChanged = onEditorContentChanged,
+                                onCursorChanged = onEditorCursorChanged,
+                                onSaveShortcut = onSaveActiveTab,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    }
+
+                    // Quick Symbol Toolbar + Cursor Status Bar
+                    if (uiState.activeTab != null) {
+                        QuickSymbolBar(
+                            onInsertSymbol = { cmController.insertSymbol(it) },
+                            onUndo = { cmController.undo() },
+                            onRedo = { cmController.redo() },
+                            onToggleFind = onToggleFindBar
+                        )
+                        EditorStatusBar(
+                            tab = uiState.activeTab!!,
+                            bottomPanelOpen = uiState.isBottomPanelOpen,
+                            onToggleBottom = { onToggleBottomPanel(BottomPanelTab.TERMINAL) }
+                        )
+                    }
+
+                    // Collapsible Bottom Panel (Terminal / Preview Console / Problems)
+                    AnimatedVisibility(visible = uiState.isBottomPanelOpen) {
+                        CollapsibleBottomPanel(
+                            uiState = uiState,
+                            terminalFontSizeSp = settings.terminalFontSizeSp,
+                            lspConfigs = lspConfigs,
+                            linuxState = linuxState,
+                            onSelectTab = { onToggleBottomPanel(it) },
+                            onClose = { onToggleBottomPanel(null) },
+                            onRunCommand = onRunTerminalCommand,
+                            onClearConsole = onClearPreviewConsole,
+                            onOpenLspManager = onNavigateLspManager
+                        )
+                    }
+                }
+            }
+        }
+
+        if (isExpandedScreen) {
+            PermanentNavigationDrawer(drawerContent = drawerBody) {
+                mainContent()
+            }
+        } else {
+            ModalNavigationDrawer(
+                drawerState = drawerState,
+                gesturesEnabled = drawerState.isOpen,
+                drawerContent = drawerBody
+            ) {
+                mainContent()
+            }
+        }
+    }
+
+    tabPendingClose?.let { dirtyTab ->
+        AlertDialog(
+            onDismissRequest = { tabPendingClose = null },
+            title = { Text("Unsaved changes in ${dirtyTab.fileName}") },
+            text = { Text("Do you want to save before closing this tab?") },
+            confirmButton = {
+                TextButton(onClick = {
+                    onSaveActiveTab()
+                    cmController.closeTab(dirtyTab.tabId)
+                    onCloseTabConfirmed(dirtyTab.tabId)
+                    tabPendingClose = null
+                }) {
+                    Text("Save & Close")
+                }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = {
+                        cmController.closeTab(dirtyTab.tabId)
+                        onCloseTabConfirmed(dirtyTab.tabId)
+                        tabPendingClose = null
+                    }) {
+                        Text("Discard", color = MaterialTheme.colorScheme.error)
+                    }
+                    TextButton(onClick = { tabPendingClose = null }) {
+                        Text("Cancel")
+                    }
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun EditorStatusBar(
+    tab: EditorTab,
+    bottomPanelOpen: Boolean,
+    onToggleBottom: () -> Unit
+) {
+    val lang = CodeLanguage.fromFileName(tab.fileName)
+    Surface(
+        color = LocalJCodeColors.current.statusBarBackground,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "Ln ${tab.cursorLine}, Col ${tab.cursorColumn}" +
+                    if (tab.selectionLength > 0) " (${tab.selectionLength} sel)" else "",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = lang.displayName,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = if (bottomPanelOpen) "Hide Panel" else "Terminal",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .clickable(onClick = onToggleBottom)
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyEditorWelcomeState(
+    projectName: String,
+    onOpenExplorer: () -> Unit,
+    onOpenSourceControl: () -> Unit,
+    onOpenRepositories: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Icon(
+            imageVector = Icons.Default.Code,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(48.dp)
+        )
+        Spacer(modifier = Modifier.height(12.dp))
+        Text(
+            text = projectName,
+            style = MaterialTheme.typography.titleLarge
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = "Open a file from the Project Explorer, inspect Git changes, or clone a repository.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.height(18.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            AssistChip(
+                onClick = onOpenExplorer,
+                label = { Text("Explorer") },
+                leadingIcon = { Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp)) }
+            )
+            AssistChip(
+                onClick = onOpenSourceControl,
+                label = { Text("Git") },
+                leadingIcon = { Icon(Icons.Default.AccountTree, contentDescription = null, modifier = Modifier.size(16.dp)) }
+            )
+            AssistChip(
+                onClick = onOpenRepositories,
+                label = { Text("Clone") },
+                leadingIcon = { Icon(Icons.Default.Storage, contentDescription = null, modifier = Modifier.size(16.dp)) }
+            )
+        }
+    }
+}
+
+@Composable
+private fun CollapsibleBottomPanel(
+    uiState: IdeWorkspaceUiState,
+    terminalFontSizeSp: Int,
+    lspConfigs: List<LspServerConfig>,
+    linuxState: LinuxModuleState,
+    onSelectTab: (BottomPanelTab) -> Unit,
+    onClose: () -> Unit,
+    onRunCommand: (String) -> Unit,
+    onClearConsole: () -> Unit,
+    onOpenLspManager: () -> Unit
+) {
+    var commandText by remember { mutableStateOf("") }
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(uiState.terminalLines.size) {
+        if (uiState.terminalLines.isNotEmpty()) {
+            listState.animateScrollToItem(uiState.terminalLines.lastIndex)
+        }
+    }
+
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 4.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(250.dp)
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TabRow(
+                    selectedTabIndex = BottomPanelTab.entries.indexOf(uiState.activeBottomTab),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    BottomPanelTab.entries.forEach { tab ->
+                        Tab(
+                            selected = uiState.activeBottomTab == tab,
+                            onClick = { onSelectTab(tab) },
+                            text = { Text(tab.title, maxLines = 1) }
+                        )
+                    }
+                }
+                IconButton(onClick = onClose, modifier = Modifier.minimumInteractiveComponentSize()) {
+                    Icon(Icons.Default.Close, contentDescription = "Close bottom panel")
+                }
+            }
+
+            when (uiState.activeBottomTab) {
+                BottomPanelTab.TERMINAL -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf("help", "ls", "git status", "git log", "clear").forEach { shortcut ->
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(6.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable { onRunCommand(shortcut) }
+                            ) {
+                                Text(
+                                    text = shortcut,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                        Text(
+                            text = linuxState.activeRuntimeName,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.align(Alignment.CenterVertically).padding(start = 6.dp)
+                        )
+                    }
+
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .background(LocalJCodeColors.current.editorBackground)
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        items(uiState.terminalLines, key = { it.id }) { line ->
+                            val color = when (line.kind) {
+                                TerminalLineKind.COMMAND -> MaterialTheme.colorScheme.primary
+                                TerminalLineKind.STDERR -> LocalJCodeColors.current.deleted
+                                TerminalLineKind.INFO -> MaterialTheme.colorScheme.onSurfaceVariant
+                                TerminalLineKind.STDOUT -> MaterialTheme.colorScheme.onSurface
+                            }
+                            Text(
+                                text = line.text,
+                                fontFamily = JetBrainsMono,
+                                fontSize = terminalFontSizeSp.sp,
+                                lineHeight = (terminalFontSizeSp + 5).sp,
+                                color = color,
+                                modifier = Modifier.padding(vertical = 1.dp)
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = commandText,
+                            onValueChange = { commandText = it },
+                            placeholder = { Text("Enter command (e.g. git status, ls, help)...") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                            keyboardActions = KeyboardActions(onSend = {
+                                if (commandText.isNotBlank()) {
+                                    onRunCommand(commandText)
+                                    commandText = ""
+                                }
+                            }),
+                            modifier = Modifier.weight(1f).testTag("terminal_command_input")
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        IconButton(
+                            onClick = {
+                                if (commandText.isNotBlank()) {
+                                    onRunCommand(commandText)
+                                    commandText = ""
+                                }
+                            },
+                            modifier = Modifier.minimumInteractiveComponentSize().testTag("terminal_send_btn")
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Run command")
+                        }
+                    }
+                }
+
+                BottomPanelTab.CONSOLE -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Web Preview Console", style = MaterialTheme.typography.labelLarge)
+                        TextButton(onClick = onClearConsole) { Text("Clear") }
+                    }
+                    LazyColumn(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp)
+                    ) {
+                        if (uiState.previewConsoleEntries.isEmpty()) {
+                            item {
+                                Text(
+                                    "No console messages recorded yet. Open Web Preview to capture JS logs and errors.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        } else {
+                            items(uiState.previewConsoleEntries, key = { it.id }) { entry ->
+                                val isErr = entry.level.equals("ERROR", true)
+                                Text(
+                                    text = "[${entry.level}] ${entry.message}",
+                                    fontFamily = JetBrainsMono,
+                                    fontSize = 11.sp,
+                                    color = if (isErr) LocalJCodeColors.current.deleted else MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                BottomPanelTab.PROBLEMS -> {
+                    val activeLspCount = lspConfigs.count { it.installStatus == LspInstallStatus.INSTALLED && it.isEnabled }
+                    Column(modifier = Modifier.fillMaxSize().padding(14.dp)) {
+                        Text(
+                            text = if (activeLspCount == 0) {
+                                "No optional Language Server installed or enabled. Basic local syntax & snippets are active in CodeMirror."
+                            } else {
+                                "$activeLspCount Language Server(s) active. Zero diagnostics reported."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        TextButton(onClick = onOpenLspManager) {
+                            Text("Open Language Services Manager")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
