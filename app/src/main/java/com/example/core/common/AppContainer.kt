@@ -13,14 +13,16 @@ import com.example.storage.InternalWorkspaceManager
 import com.example.storage.SafWorkspaceManager
 import com.example.storage.WorkspaceBridge
 import com.example.storage.ZipBackupManager
+import com.example.terminal.AndroidSharedStorageResolver
 import com.example.terminal.NativeCommandEngine
+import com.example.terminal.TermuxEnvironmentInitializer
 import java.io.File
 
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
     val appFilesDir: File = appContext.filesDir
     val appCacheDir: File = appContext.cacheDir
-    val termuxHomeDir: File = File(appFilesDir, "jcode_home").apply { mkdirs() }
+    val termuxHomeDir: File = File(appFilesDir, "home").apply { mkdirs() }
 
     val settingsRepository = SettingsRepository(appContext)
     val internalWorkspaceManager = InternalWorkspaceManager(
@@ -48,6 +50,10 @@ class AppContainer(context: Context) {
     val lspManager = LspServerManager(appFilesDir, settingsRepository)
     val linuxRuntimeManager = LinuxRuntimeManager(appFilesDir, settingsRepository)
     val pkgManager = TermuxPackageManager(appFilesDir)
+    val sharedStorageResolver = AndroidSharedStorageResolver(appContext, termuxHomeDir)
+    val termuxEnvironmentInitializer = TermuxEnvironmentInitializer(appFilesDir, pkgManager).apply {
+        ensureInitialized()
+    }
     val commandEngine = NativeCommandEngine(
         jgitEngine = jgitEngine,
         credentialStore = credentialStore,
@@ -56,6 +62,7 @@ class AppContainer(context: Context) {
         linuxRuntimeManager = linuxRuntimeManager,
         termuxHomeDir = termuxHomeDir,
         internalWorkspacesBaseDir = appFilesDir,
-        externalAppDataBaseDir = appContext.getExternalFilesDir(null)
+        externalAppDataBaseDir = appContext.getExternalFilesDir(null),
+        sharedStorageResolver = sharedStorageResolver
     )
 }

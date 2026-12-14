@@ -30,6 +30,7 @@ class SettingsRepository(private val context: Context) {
         val LSP_CONFIGS = stringPreferencesKey("lsp_configs_json")
         val LINUX_STATE = stringPreferencesKey("linux_module_state_json")
         val HIDDEN_PROJECT_IDS = stringPreferencesKey("hidden_project_ids_json")
+        val SHARED_STORAGE_URIS = stringPreferencesKey("shared_storage_uris_json")
     }
 
     val settingsFlow: Flow<IdeSettings> = context.jcodeDataStore.data.map { prefs ->
@@ -46,6 +47,12 @@ class SettingsRepository(private val context: Context) {
 
     val safWorkspaceUrisFlow: Flow<List<String>> = context.jcodeDataStore.data.map { prefs ->
         prefs[Keys.SAF_WORKSPACES]?.let { raw ->
+            runCatching { json.decodeFromString<List<String>>(raw) }.getOrNull()
+        } ?: emptyList()
+    }
+
+    val sharedStorageUrisFlow: Flow<List<String>> = context.jcodeDataStore.data.map { prefs ->
+        prefs[Keys.SHARED_STORAGE_URIS]?.let { raw ->
             runCatching { json.decodeFromString<List<String>>(raw) }.getOrNull()
         } ?: emptyList()
     }
@@ -107,6 +114,25 @@ class SettingsRepository(private val context: Context) {
                 runCatching { json.decodeFromString<List<String>>(raw) }.getOrNull()
             } ?: emptyList()
             prefs[Keys.SAF_WORKSPACES] = json.encodeToString(current.filterNot { it == uri })
+        }
+    }
+
+    suspend fun addSharedStorageUri(uri: String) {
+        context.jcodeDataStore.edit { prefs ->
+            val current = prefs[Keys.SHARED_STORAGE_URIS]?.let { raw ->
+                runCatching { json.decodeFromString<List<String>>(raw) }.getOrNull()
+            } ?: emptyList()
+            val updated = (listOf(uri) + current.filterNot { it == uri }).distinct()
+            prefs[Keys.SHARED_STORAGE_URIS] = json.encodeToString(updated)
+        }
+    }
+
+    suspend fun removeSharedStorageUri(uri: String) {
+        context.jcodeDataStore.edit { prefs ->
+            val current = prefs[Keys.SHARED_STORAGE_URIS]?.let { raw ->
+                runCatching { json.decodeFromString<List<String>>(raw) }.getOrNull()
+            } ?: emptyList()
+            prefs[Keys.SHARED_STORAGE_URIS] = json.encodeToString(current.filterNot { it == uri })
         }
     }
 

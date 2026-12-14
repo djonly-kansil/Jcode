@@ -13,6 +13,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -38,9 +39,9 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.SelectAll
@@ -64,13 +65,24 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -79,6 +91,7 @@ import com.example.core.common.LocalAppStrings
 import com.example.core.model.SystemTerminalWindowMode
 import com.example.core.model.TerminalEntry
 import com.example.core.model.TerminalLineKind
+import com.example.terminal.TabCompletionResult
 import com.example.ui.theme.JetBrainsMono
 import java.io.File
 
@@ -113,6 +126,10 @@ fun SystemTermuxTerminalOverlay(
     onToggleWindowMode: () -> Unit,
     onClose: () -> Unit,
     onRunCommand: (String) -> Unit,
+    onInterrupt: () -> Unit,
+    onTabComplete: (String) -> TabCompletionResult,
+    onShowTabSuggestions: (List<String>) -> Unit,
+    onRequestSharedStorageSaf: () -> Unit,
     onToggleLineSelection: (String) -> Unit,
     onSelectAllLines: () -> Unit,
     onClearLineSelection: () -> Unit,
@@ -125,19 +142,30 @@ fun SystemTermuxTerminalOverlay(
     var historyIndex by remember { mutableIntStateOf(-1) }
     var ctrlArmed by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
+    val focusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
 
     BackHandler(enabled = visible) {
         onClose()
     }
 
     LaunchedEffect(lines.size, visible) {
-        if (visible && lines.isNotEmpty()) {
-            listState.animateScrollToItem(lines.lastIndex)
+        if (visible) {
+            listState.animateScrollToItem(lines.size)
+        }
+    }
+
+    LaunchedEffect(visible) {
+        if (visible) {
+            runCatching {
+                focusRequester.requestFocus()
+                keyboardController?.show()
+            }
         }
     }
 
     val heightFraction by animateFloatAsState(
-        targetValue = if (windowMode == SystemTerminalWindowMode.FULLSCREEN) 1f else 0.56f,
+        targetValue = if (windowMode == SystemTerminalWindowMode.FULLSCREEN) 1f else 0.58f,
         animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
         label = "termux_height_fraction"
     )
@@ -148,7 +176,32 @@ fun SystemTermuxTerminalOverlay(
             homeDirPath.isNotBlank() && cwdPath.startsWith("$homeDirPath/") -> "~" + cwdPath.removePrefix(homeDirPath)
             cwdPath == prefixDirPath -> "\$PREFIX"
             prefixDirPath.isNotBlank() && cwdPath.startsWith("$prefixDirPath/") -> "\$PREFIX" + cwdPath.removePrefix(prefixDirPath)
+            cwdPath == "/storage/emulated/0" || cwdPath == "/sdcard" -> "/sdcard"
+            cwdPath.startsWith("/storage/emulated/0/") -> "/sdcard/" + cwdPath.removePrefix("/storage/emulated/0/")
             else -> File(cwdPath).name.ifBlank { "/" }
+        }
+    }
+
+    val submitInlineCommand: (String) -> Unit = { rawText ->
+        val cmd = rawText.replace("\n", "").trim()
+        if (cmd.isNotEmpty()) {
+            if (ctrlArmed && cmd.equals("l", ignoreCase = true)) {
+                onRunCommand("clear")
+            } else {
+                onRunCommand(cmd)
+            }
+        } else {
+            onRunCommand("")
+        }
+        inputField = TextFieldValue("")
+        historyIndex = -1
+        ctrlArmed = false
+    }
+
+    val focusTerminalInput: () -> Unit = {
+        runCatching {
+            focusRequester.requestFocus()
+            keyboardController?.show()
         }
     }
 
@@ -231,7 +284,7 @@ fun SystemTermuxTerminalOverlay(
                                         .clickable(onClick = onOpenTerminalLevels)
                                 ) {
                                     Text(
-                                        text = "L$activeLevel",
+                                        text = "L$activeLevel · bash",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = TermuxPalette.PromptAccent,
                                         fontWeight = FontWeight.SemiBold,
@@ -246,6 +299,19 @@ fun SystemTermuxTerminalOverlay(
                                 color = TermuxPalette.InfoText,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        IconButton(
+                            onClick = onRequestSharedStorageSaf,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("termux_setup_storage_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.FolderOpen,
+                                contentDescription = strings.setupSharedStorageCd,
+                                tint = TermuxPalette.PromptAccent
                             )
                         }
 
@@ -305,7 +371,7 @@ fun SystemTermuxTerminalOverlay(
                         )
                     }
 
-                    // Contextual Selection Bar when lines are tapped
+                    // Contextual Selection Bar when transcript lines are tapped
                     AnimatedVisibility(visible = selectedLineIds.isNotEmpty()) {
                         Row(
                             modifier = Modifier
@@ -360,133 +426,159 @@ fun SystemTermuxTerminalOverlay(
 
                     HorizontalDivider(color = TermuxPalette.Border)
 
-                    // Terminal Session Transcript (Tap lines to select for copying)
-                    LazyColumn(
-                        state = listState,
+                    // Direct Terminal Buffer Canvas (Inline prompt & cursor directly inside terminal — no bottom input box)
+                    Box(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 6.dp)
-                    ) {
-                        items(lines, key = { it.id }) { line ->
-                            val isSelected = line.id in selectedLineIds
-                            val textColor = when (line.kind) {
-                                TerminalLineKind.COMMAND -> TermuxPalette.PromptAccent
-                                TerminalLineKind.STDERR -> TermuxPalette.StderrText
-                                TerminalLineKind.INFO -> TermuxPalette.InfoText
-                                TerminalLineKind.STDOUT -> TermuxPalette.StdoutText
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(4.dp))
-                                    .background(if (isSelected) TermuxPalette.SelectedLineBg else Color.Transparent)
-                                    .clickable { onToggleLineSelection(line.id) }
-                                    .padding(horizontal = 4.dp, vertical = 3.dp)
-                            ) {
-                                Text(
-                                    text = line.text,
-                                    fontFamily = JetBrainsMono,
-                                    fontSize = terminalFontSizeSp.sp,
-                                    lineHeight = (terminalFontSizeSp + 5).sp,
-                                    color = textColor
-                                )
-                            }
-                        }
-                    }
-
-                    HorizontalDivider(color = TermuxPalette.Border)
-
-                    // Command Input Prompt
-                    val submitCommand: () -> Unit = {
-                        val cmd = inputField.text.trim()
-                        if (cmd.isNotEmpty()) {
-                            if (ctrlArmed && cmd.equals("l", ignoreCase = true)) {
-                                onRunCommand("clear")
-                            } else {
-                                onRunCommand(cmd)
-                            }
-                            inputField = TextFieldValue("")
-                            historyIndex = -1
-                            ctrlArmed = false
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
                             .background(TermuxPalette.Background)
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) {
+                                focusTerminalInput()
+                            }
                     ) {
-                        Text(
-                            text = "$shortPrompt $",
-                            fontFamily = JetBrainsMono,
-                            fontSize = terminalFontSizeSp.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = TermuxPalette.PromptAccent
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        BasicTextField(
-                            value = inputField,
-                            onValueChange = { next ->
-                                if (ctrlArmed && next.text.length > inputField.text.length) {
-                                    val addedChar = next.text.lastOrNull()?.lowercaseChar()
-                                    ctrlArmed = false
-                                    when (addedChar) {
-                                        'c' -> {
-                                            inputField = TextFieldValue("")
-                                        }
-                                        'l' -> {
-                                            inputField = TextFieldValue("")
-                                            onRunCommand("clear")
-                                        }
-                                        else -> inputField = next
-                                    }
-                                } else {
-                                    inputField = next
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            items(lines, key = { it.id }) { line ->
+                                val isSelected = line.id in selectedLineIds
+                                val textColor = when (line.kind) {
+                                    TerminalLineKind.COMMAND -> TermuxPalette.PromptAccent
+                                    TerminalLineKind.STDERR -> TermuxPalette.StderrText
+                                    TerminalLineKind.INFO -> TermuxPalette.InfoText
+                                    TerminalLineKind.STDOUT -> TermuxPalette.StdoutText
                                 }
-                            },
-                            singleLine = true,
-                            textStyle = TextStyle(
-                                fontFamily = JetBrainsMono,
-                                fontSize = terminalFontSizeSp.sp,
-                                color = TermuxPalette.StdoutText
-                            ),
-                            cursorBrush = SolidColor(TermuxPalette.PromptAccent),
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                            keyboardActions = KeyboardActions(onSend = { submitCommand() }),
-                            decorationBox = { inner ->
-                                Box(contentAlignment = Alignment.CenterStart) {
-                                    if (inputField.text.isEmpty()) {
-                                        Text(
-                                            text = strings.termuxPlaceholder,
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(if (isSelected) TermuxPalette.SelectedLineBg else Color.Transparent)
+                                        .clickable {
+                                            if (selectedLineIds.isNotEmpty() || line.text.isNotBlank()) {
+                                                onToggleLineSelection(line.id)
+                                            }
+                                            focusTerminalInput()
+                                        }
+                                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                                ) {
+                                    Text(
+                                        text = line.text,
+                                        fontFamily = JetBrainsMono,
+                                        fontSize = terminalFontSizeSp.sp,
+                                        lineHeight = (terminalFontSizeSp + 5).sp,
+                                        color = textColor
+                                    )
+                                }
+                            }
+
+                            // Active Interactive Terminal Prompt Inline inside Buffer
+                            item(key = "active_inline_prompt") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable(
+                                            interactionSource = remember { MutableInteractionSource() },
+                                            indication = null
+                                        ) {
+                                            focusTerminalInput()
+                                        }
+                                        .padding(horizontal = 4.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.Top
+                                ) {
+                                    Text(
+                                        text = "$shortPrompt $ ",
+                                        fontFamily = JetBrainsMono,
+                                        fontSize = terminalFontSizeSp.sp,
+                                        lineHeight = (terminalFontSizeSp + 5).sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = TermuxPalette.PromptAccent
+                                    )
+                                    BasicTextField(
+                                        value = inputField,
+                                        onValueChange = { next ->
+                                            if (ctrlArmed && next.text.length > inputField.text.length) {
+                                                val addedChar = next.text.lastOrNull()?.lowercaseChar()
+                                                ctrlArmed = false
+                                                when (addedChar) {
+                                                    'c' -> {
+                                                        inputField = TextFieldValue("")
+                                                        onInterrupt()
+                                                    }
+                                                    'l' -> {
+                                                        inputField = TextFieldValue("")
+                                                        onRunCommand("clear")
+                                                    }
+                                                    else -> inputField = next
+                                                }
+                                            } else if (next.text.contains('\n')) {
+                                                submitInlineCommand(next.text)
+                                            } else {
+                                                inputField = next
+                                            }
+                                        },
+                                        textStyle = TextStyle(
                                             fontFamily = JetBrainsMono,
                                             fontSize = terminalFontSizeSp.sp,
-                                            color = TermuxPalette.InfoText,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    inner()
+                                            lineHeight = (terminalFontSizeSp + 5).sp,
+                                            color = TermuxPalette.StdoutText
+                                        ),
+                                        cursorBrush = SolidColor(TermuxPalette.PromptAccent),
+                                        keyboardOptions = KeyboardOptions(
+                                            capitalization = KeyboardCapitalization.None,
+                                            autoCorrectEnabled = false,
+                                            keyboardType = KeyboardType.Ascii,
+                                            imeAction = ImeAction.Done
+                                        ),
+                                        keyboardActions = KeyboardActions(
+                                            onDone = { submitInlineCommand(inputField.text) },
+                                            onSend = { submitInlineCommand(inputField.text) },
+                                            onGo = { submitInlineCommand(inputField.text) }
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .defaultMinSize(minHeight = 28.dp)
+                                            .focusRequester(focusRequester)
+                                            .onPreviewKeyEvent { keyEvent ->
+                                                if (keyEvent.type == KeyEventType.KeyDown) {
+                                                    when {
+                                                        keyEvent.key == Key.Enter -> {
+                                                            submitInlineCommand(inputField.text)
+                                                            true
+                                                        }
+                                                        keyEvent.key == Key.Tab -> {
+                                                            val res = onTabComplete(inputField.text)
+                                                            val changed = res.updatedText != inputField.text
+                                                            inputField = TextFieldValue(res.updatedText, TextRange(res.updatedText.length))
+                                                            if (!changed && res.matches.size > 1) {
+                                                                onShowTabSuggestions(res.matches)
+                                                            }
+                                                            true
+                                                        }
+                                                        keyEvent.isCtrlPressed && keyEvent.key == Key.C -> {
+                                                            inputField = TextFieldValue("")
+                                                            ctrlArmed = false
+                                                            onInterrupt()
+                                                            true
+                                                        }
+                                                        keyEvent.isCtrlPressed && keyEvent.key == Key.L -> {
+                                                            inputField = TextFieldValue("")
+                                                            ctrlArmed = false
+                                                            onRunCommand("clear")
+                                                            true
+                                                        }
+                                                        else -> false
+                                                    }
+                                                } else false
+                                            }
+                                            .testTag("termux_inline_input")
+                                    )
                                 }
-                            },
-                            modifier = Modifier
-                                .weight(1f)
-                                .defaultMinSize(minHeight = 36.dp)
-                                .testTag("termux_command_input")
-                        )
-                        IconButton(
-                            onClick = submitCommand,
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("termux_send_btn")
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.Send,
-                                contentDescription = strings.runCommand,
-                                tint = TermuxPalette.PromptAccent
-                            )
+                            }
                         }
                     }
 
@@ -511,6 +603,7 @@ fun SystemTermuxTerminalOverlay(
                             }
                             val newCursor = selStart + token.length
                             inputField = TextFieldValue(updated, TextRange(newCursor))
+                            focusTerminalInput()
                         }
 
                         TermuxExtraKeyChip(label = "ESC", active = false) {
@@ -518,16 +611,23 @@ fun SystemTermuxTerminalOverlay(
                             if (inputField.text.isEmpty()) onClose() else inputField = TextFieldValue("")
                         }
                         TermuxExtraKeyChip(label = "TAB", active = false) {
-                            val token = inputField.text.trim()
-                            if (token.startsWith("pkg ")) onRunCommand("pkg search ")
-                            else insertToken("  ")
+                            val res = onTabComplete(inputField.text)
+                            val changed = res.updatedText != inputField.text
+                            inputField = TextFieldValue(res.updatedText, TextRange(res.updatedText.length))
+                            if (!changed && res.matches.size > 1) {
+                                onShowTabSuggestions(res.matches)
+                            }
+                            focusTerminalInput()
                         }
                         TermuxExtraKeyChip(label = "CTRL", active = ctrlArmed) {
                             ctrlArmed = !ctrlArmed
+                            focusTerminalInput()
                         }
                         TermuxExtraKeyChip(label = "/", active = false) { insertToken("/") }
                         TermuxExtraKeyChip(label = "-", active = false) { insertToken("-") }
                         TermuxExtraKeyChip(label = "~", active = false) { insertToken("~") }
+                        TermuxExtraKeyChip(label = "|", active = false) { insertToken("|") }
+                        TermuxExtraKeyChip(label = "&", active = false) { insertToken("&& ") }
                         TermuxExtraKeyChip(label = "\$HOME", active = false) { insertToken("\$HOME") }
                         TermuxExtraKeyChip(label = "\$PREFIX", active = false) { insertToken("\$PREFIX") }
                         TermuxExtraKeyChip(label = "↑", active = false) {
@@ -537,6 +637,7 @@ fun SystemTermuxTerminalOverlay(
                                 val cmd = commandHistory[nextIdx]
                                 inputField = TextFieldValue(cmd, TextRange(cmd.length))
                             }
+                            focusTerminalInput()
                         }
                         TermuxExtraKeyChip(label = "↓", active = false) {
                             if (commandHistory.isNotEmpty() && historyIndex != -1) {
@@ -549,14 +650,18 @@ fun SystemTermuxTerminalOverlay(
                                     inputField = TextFieldValue("")
                                 }
                             }
+                            focusTerminalInput()
                         }
                         TermuxExtraKeyChip(label = "CTRL+C", active = false) {
                             ctrlArmed = false
                             inputField = TextFieldValue("")
+                            onInterrupt()
+                            focusTerminalInput()
                         }
                         TermuxExtraKeyChip(label = "CTRL+L", active = false) {
                             ctrlArmed = false
                             onRunCommand("clear")
+                            focusTerminalInput()
                         }
                     }
                 }

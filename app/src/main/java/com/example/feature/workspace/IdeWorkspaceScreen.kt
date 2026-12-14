@@ -115,6 +115,7 @@ import com.example.feature.editor.EditorTabStrip
 import com.example.feature.editor.FindReplaceBar
 import com.example.feature.editor.QuickSymbolBar
 import com.example.storage.InternalWorkspaceManager
+import com.example.terminal.TabCompletionResult
 import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.LocalJCodeColors
@@ -176,6 +177,10 @@ fun IdeWorkspaceScreen(
     onCloseSystemTerminal: () -> Unit,
     onToggleSystemTerminalWindowMode: () -> Unit,
     onRunSystemTerminalCommand: (String) -> Unit,
+    onInterruptSystemTerminal: () -> Unit,
+    onTabCompleteSystemTerminal: (String) -> TabCompletionResult,
+    onShowSystemTabSuggestions: (List<String>) -> Unit,
+    onRequestSharedStorageSaf: () -> Unit,
     onToggleSystemTerminalLineSelection: (String) -> Unit,
     onSelectAllSystemTerminalLines: () -> Unit,
     onClearSystemTerminalLineSelection: () -> Unit,
@@ -562,6 +567,10 @@ fun IdeWorkspaceScreen(
             onToggleWindowMode = onToggleSystemTerminalWindowMode,
             onClose = onCloseSystemTerminal,
             onRunCommand = onRunSystemTerminalCommand,
+            onInterrupt = onInterruptSystemTerminal,
+            onTabComplete = onTabCompleteSystemTerminal,
+            onShowTabSuggestions = onShowSystemTabSuggestions,
+            onRequestSharedStorageSaf = onRequestSharedStorageSaf,
             onToggleLineSelection = onToggleSystemTerminalLineSelection,
             onSelectAllLines = onSelectAllSystemTerminalLines,
             onClearLineSelection = onClearSystemTerminalLineSelection,

@@ -46,13 +46,13 @@ class TermuxPackageManager(
     private val httpClient: OkHttpClient = OkHttpClient()
 ) {
     private val pkgRootDir = File(appFilesDir, "jcode_pkg").apply { mkdirs() }
-    private val prefixDir = File(pkgRootDir, "usr").apply { mkdirs() }
+    private val prefixDir = File(appFilesDir, "usr").apply { mkdirs() }
     private val prefixBinDir = File(prefixDir, "bin").apply { mkdirs() }
     private val prefixLibDir = File(prefixDir, "lib").apply { mkdirs() }
     private val prefixEtcDir = File(prefixDir, "etc").apply { mkdirs() }
     private val dbFile = File(pkgRootDir, "pkg_database.json")
     private val installedPrefixDir = File(prefixDir, "var/lib/dpkg").apply { mkdirs() }
-    private val cacheDir = File(pkgRootDir, "cache").apply { mkdirs() }
+    private val cacheDir = File(prefixDir, "var/cache/apt/archives").apply { mkdirs() }
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
 
     private val _snapshotFlow = MutableStateFlow(buildSnapshot(loadOrInitDb()))
@@ -81,6 +81,22 @@ class TermuxPackageManager(
 
     fun listInstalledPrefixBinaries(): List<String> =
         prefixBinDir.listFiles()?.filter { it.isFile }?.map { it.name }?.sorted().orEmpty()
+
+    fun listInstalledPackageRecords(): List<InstalledPkgRecord> =
+        loadOrInitDb().installed.values.sortedBy { it.name.lowercase() }
+
+    fun getInstalledPackageFiles(packageName: String): List<String> {
+        val clean = packageName.trim()
+        val rec = loadOrInitDb().installed.values.firstOrNull { it.name.equals(clean, true) } ?: return emptyList()
+        val files = mutableListOf(
+            "${prefixDir.absolutePath}/var/lib/dpkg/${rec.name}/manifest.json",
+            "${prefixDir.absolutePath}/var/lib/dpkg/${rec.name}/status"
+        )
+        binariesForPackage(rec.name).forEach { bin ->
+            files += "${prefixBinDir.absolutePath}/$bin"
+        }
+        return files
+    }
 
     suspend fun updateIndex(customRepoUrl: String? = null): PkgCommandResult = withContext(Dispatchers.IO) {
         val db = loadOrInitDb()
@@ -492,14 +508,19 @@ class TermuxPackageManager(
         }
         File(pkgDir, "manifest.json").writeText(json.encodeToString(pkg))
         File(pkgDir, "status").writeText("install ok installed\nPackage: ${pkg.name}\nVersion: ${pkg.version}\nArchitecture: ${pkg.architecture}\n")
+        val docDir = File(prefixDir, "share/doc/${pkg.name}").apply { mkdirs() }
+        File(docDir, "README").writeText("${pkg.name} ${pkg.version} (${pkg.architecture})\n${pkg.description}\n")
         binariesForPackage(pkg.name).forEach { binName ->
-            File(prefixBinDir, binName).writeText(
-                "#!/data/data/com.termux/files/usr/bin/sh\n# JCode shared \$PREFIX binary: $binName (${pkg.name} ${pkg.version})\n"
+            val binFile = File(prefixBinDir, binName)
+            binFile.writeText(
+                "#!${prefixBinDir.absolutePath}/sh\n# JCode shared \$PREFIX binary: $binName (${pkg.name} ${pkg.version})\nexec ${prefixBinDir.absolutePath}/bash -c \"$binName \\\"\\$@\\\"\" -- \"\\$@\"\n"
             )
+            binFile.setExecutable(true, false)
         }
     }
 
     private fun binariesForPackage(packageName: String): List<String> = when (packageName.lowercase()) {
+        "bash" -> listOf("bash", "sh")
         "nodejs", "nodejs-lts" -> listOf("node", "npm", "npx")
         "python" -> listOf("python", "python3", "pip", "pip3")
         "openssh" -> listOf("ssh", "ssh-keygen", "scp", "sftp")
@@ -510,7 +531,14 @@ class TermuxPackageManager(
         "clang" -> listOf("clang", "clang++", "clangd")
         "rust" -> listOf("rustc", "cargo")
         "golang" -> listOf("go", "gofmt")
-        "coreutils" -> listOf("ls", "cat", "cp", "mv", "mkdir", "touch", "rm", "head", "tail", "wc")
+        "coreutils" -> listOf("ls", "cat", "cp", "mv", "mkdir", "rmdir", "touch", "rm", "head", "tail", "wc", "chmod", "date", "uname", "env", "printenv", "basename", "dirname", "realpath", "stat", "sort", "uniq", "tr", "cut", "du", "df", "whoami", "id")
+        "findutils" -> listOf("find", "xargs")
+        "gawk" -> listOf("awk", "gawk")
+        "tar" -> listOf("tar")
+        "gzip" -> listOf("gzip", "gunzip", "zcat")
+        "grep" -> listOf("grep", "egrep", "fgrep")
+        "sed" -> listOf("sed")
+        "less" -> listOf("less")
         "jq-custom" -> listOf("jq")
         else -> listOf(packageName.lowercase())
     }
@@ -534,12 +562,24 @@ class TermuxPackageManager(
     }
 
     private fun loadOrInitDb(): PkgDbDisk {
+        val baselineCatalog = defaultBionicCatalog()
         if (dbFile.exists()) {
             runCatching {
                 val loaded = json.decodeFromString<PkgDbDisk>(dbFile.readText())
-                if (loaded.repoIndex.isNotEmpty()) return loaded
+                if (loaded.repoIndex.isNotEmpty()) {
+                    // Ensure newly added baseline catalog entries exist without overwriting user state
+                    val mergedCatalog = (loaded.repoIndex + baselineCatalog.filter { b ->
+                        loaded.repoIndex.none { it.name == b.name }
+                    }).sortedBy { it.name }
+                    return if (mergedCatalog.size != loaded.repoIndex.size) {
+                        val next = loaded.copy(repoIndex = mergedCatalog)
+                        dbFile.writeText(json.encodeToString(next))
+                        next
+                    } else loaded
+                }
             }
         }
+        val arch = deviceArch
         val initial = PkgDbDisk(
             repositories = listOf(
                 PkgRepositoryConfig(
@@ -551,18 +591,34 @@ class TermuxPackageManager(
                     lastUpdatedMillis = System.currentTimeMillis()
                 )
             ),
-            repoIndex = defaultBionicCatalog(),
+            repoIndex = baselineCatalog,
             installed = mapOf(
-                "bash" to InstalledPkgRecord("bash", "5.2.37", "aarch64", listOf("libandroid-support", "ncurses"), 1_900_000L, status = PkgInstallStatus.INSTALLED),
-                "coreutils" to InstalledPkgRecord("coreutils", "9.6", "aarch64", listOf("libgmp"), 3_100_000L, status = PkgInstallStatus.INSTALLED),
-                "ncurses" to InstalledPkgRecord("ncurses", "6.5", "aarch64", emptyList(), 980_000L, isExplicit = false, status = PkgInstallStatus.INSTALLED),
-                "libandroid-support" to InstalledPkgRecord("libandroid-support", "29", "aarch64", emptyList(), 120_000L, isExplicit = false, status = PkgInstallStatus.INSTALLED),
-                "libgmp" to InstalledPkgRecord("libgmp", "6.3.0", "aarch64", emptyList(), 480_000L, isExplicit = false, status = PkgInstallStatus.INSTALLED)
+                "bash" to InstalledPkgRecord("bash", "5.2.37", arch, listOf("libandroid-support", "ncurses"), 1_900_000L, status = PkgInstallStatus.INSTALLED),
+                "coreutils" to InstalledPkgRecord("coreutils", "9.6", arch, listOf("libgmp"), 3_100_000L, status = PkgInstallStatus.INSTALLED),
+                "ncurses" to InstalledPkgRecord("ncurses", "6.5", arch, emptyList(), 980_000L, isExplicit = false, status = PkgInstallStatus.INSTALLED),
+                "libandroid-support" to InstalledPkgRecord("libandroid-support", "29", arch, emptyList(), 120_000L, isExplicit = false, status = PkgInstallStatus.INSTALLED),
+                "libgmp" to InstalledPkgRecord("libgmp", "6.3.0", arch, emptyList(), 480_000L, isExplicit = false, status = PkgInstallStatus.INSTALLED),
+                "ca-certificates" to InstalledPkgRecord("ca-certificates", "20241223", "all", emptyList(), 320_000L, isExplicit = false, status = PkgInstallStatus.INSTALLED),
+                "openssl" to InstalledPkgRecord("openssl", "3.4.0", arch, listOf("ca-certificates"), 5_600_000L, isExplicit = false, status = PkgInstallStatus.INSTALLED),
+                "libcurl" to InstalledPkgRecord("libcurl", "8.11.1", arch, listOf("openssl"), 1_150_000L, isExplicit = false, status = PkgInstallStatus.INSTALLED),
+                "git" to InstalledPkgRecord("git", "2.48.1", arch, listOf("libcurl", "openssl"), 14_800_000L, status = PkgInstallStatus.INSTALLED),
+                "curl" to InstalledPkgRecord("curl", "8.11.1", arch, listOf("libcurl", "openssl"), 680_000L, status = PkgInstallStatus.INSTALLED),
+                "wget" to InstalledPkgRecord("wget", "1.25.0", arch, listOf("openssl"), 1_240_000L, status = PkgInstallStatus.INSTALLED),
+                "openssh" to InstalledPkgRecord("openssh", "9.9p1", arch, listOf("openssl"), 3_800_000L, status = PkgInstallStatus.INSTALLED),
+                "nano" to InstalledPkgRecord("nano", "8.3", arch, listOf("ncurses"), 1_050_000L, status = PkgInstallStatus.INSTALLED),
+                "vim" to InstalledPkgRecord("vim", "9.1.0950", arch, listOf("ncurses"), 6_400_000L, status = PkgInstallStatus.INSTALLED),
+                "grep" to InstalledPkgRecord("grep", "3.11", arch, emptyList(), 620_000L, status = PkgInstallStatus.INSTALLED),
+                "sed" to InstalledPkgRecord("sed", "4.9", arch, emptyList(), 440_000L, status = PkgInstallStatus.INSTALLED),
+                "gawk" to InstalledPkgRecord("gawk", "5.3.1", arch, listOf("libgmp"), 1_400_000L, status = PkgInstallStatus.INSTALLED),
+                "findutils" to InstalledPkgRecord("findutils", "4.10.0", arch, emptyList(), 720_000L, status = PkgInstallStatus.INSTALLED),
+                "tar" to InstalledPkgRecord("tar", "1.35", arch, emptyList(), 980_000L, status = PkgInstallStatus.INSTALLED),
+                "gzip" to InstalledPkgRecord("gzip", "1.13", arch, emptyList(), 290_000L, status = PkgInstallStatus.INSTALLED),
+                "less" to InstalledPkgRecord("less", "668", arch, listOf("ncurses"), 360_000L, status = PkgInstallStatus.INSTALLED)
             ),
             lastSyncMillis = System.currentTimeMillis(),
             lastSyncMessage = "Initialized Android/Bionic Termux-compatible package catalog."
         )
-        // Ensure baseline package manifests exist on disk
+        // Ensure baseline package manifests and $PREFIX/bin executables exist on disk
         initial.installed.keys.forEach { name ->
             initial.repoIndex.firstOrNull { it.name == name }?.let { provisionPackageFiles(it) }
         }
@@ -648,6 +704,13 @@ class TermuxPackageManager(
             PkgPackageMetadata("libcurl", "8.11.1", arch, 24, 420_000, 1_150_000, listOf("openssl"), section = "libs", description = "Multi-protocol file transfer library", repoUrl = repo),
             PkgPackageMetadata("bash", "5.2.37", arch, 24, 720_000, 1_900_000, listOf("libandroid-support", "ncurses"), section = "shells", description = "GNU Bourne-Again Shell", repoUrl = repo),
             PkgPackageMetadata("coreutils", "9.6", arch, 24, 1_120_000, 3_100_000, listOf("libgmp"), section = "utils", description = "GNU core file, shell and text utilities", repoUrl = repo),
+            PkgPackageMetadata("grep", "3.11", arch, 24, 240_000, 620_000, emptyList(), section = "utils", description = "GNU grep, egrep and fgrep pattern matcher", repoUrl = repo),
+            PkgPackageMetadata("sed", "4.9", arch, 24, 180_000, 440_000, emptyList(), section = "utils", description = "GNU stream editor", repoUrl = repo),
+            PkgPackageMetadata("gawk", "5.3.1", arch, 24, 520_000, 1_400_000, listOf("libgmp"), section = "utils", description = "GNU awk pattern scanning and processing language", repoUrl = repo),
+            PkgPackageMetadata("findutils", "4.10.0", arch, 24, 280_000, 720_000, emptyList(), section = "utils", description = "GNU find and xargs utilities", repoUrl = repo),
+            PkgPackageMetadata("tar", "1.35", arch, 24, 390_000, 980_000, emptyList(), section = "utils", description = "GNU tar archive utility", repoUrl = repo),
+            PkgPackageMetadata("gzip", "1.13", arch, 24, 120_000, 290_000, emptyList(), section = "utils", description = "GNU compression utilities", repoUrl = repo),
+            PkgPackageMetadata("less", "668", arch, 24, 140_000, 360_000, listOf("ncurses"), section = "utils", description = "Terminal pager program similar to more", repoUrl = repo),
             PkgPackageMetadata("curl", "8.11.1", arch, 24, 290_000, 680_000, listOf("libcurl", "openssl"), section = "net", description = "Command line tool for transferring data with URLs", repoUrl = repo),
             PkgPackageMetadata("wget", "1.25.0", arch, 24, 460_000, 1_240_000, listOf("openssl"), section = "net", description = "Network utility to retrieve files from the Web", repoUrl = repo),
             PkgPackageMetadata("openssh", "9.9p1", arch, 24, 1_380_000, 3_800_000, listOf("openssl"), section = "net", description = "OpenSSH client, ssh-keygen, and secure transfer tools", repoUrl = repo),

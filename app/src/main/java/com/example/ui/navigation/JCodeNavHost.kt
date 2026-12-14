@@ -5,6 +5,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -112,6 +113,27 @@ fun JCodeRootApp(container: AppContainer) {
         }
     }
 
+    val termuxStorageSafLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }
+            workspaceVm.attachTermuxSharedStorageSaf(treeUri)
+        }
+    }
+
+    LaunchedEffect(workspaceState.pendingSafStorageSetup) {
+        if (workspaceState.pendingSafStorageSetup) {
+            workspaceVm.consumePendingSafStorageSetup()
+            termuxStorageSafLauncher.launch(null)
+        }
+    }
+
     val activeWorkspaceId = workspaceState.activeProject?.id ?: "global"
     val activeRepoDir = workspaceState.activeProject?.let {
         container.workspaceBridge.getWorkingDirectory(it)
@@ -192,6 +214,10 @@ fun JCodeRootApp(container: AppContainer) {
                         onCloseSystemTerminal = workspaceVm::closeSystemTerminal,
                         onToggleSystemTerminalWindowMode = workspaceVm::toggleSystemTerminalWindowMode,
                         onRunSystemTerminalCommand = workspaceVm::executeSystemTerminalCommand,
+                        onInterruptSystemTerminal = workspaceVm::interruptSystemTerminal,
+                        onTabCompleteSystemTerminal = workspaceVm::completeSystemTerminalTab,
+                        onShowSystemTabSuggestions = workspaceVm::showSystemTabSuggestions,
+                        onRequestSharedStorageSaf = workspaceVm::requestTermuxSharedStorageSaf,
                         onToggleSystemTerminalLineSelection = workspaceVm::toggleSystemTerminalLineSelection,
                         onSelectAllSystemTerminalLines = workspaceVm::selectAllSystemTerminalLines,
                         onClearSystemTerminalLineSelection = workspaceVm::clearSystemTerminalLineSelection,

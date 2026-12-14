@@ -45,25 +45,25 @@ internal object CommandToolHandlers {
             "update" -> {
                 val res = pkgManager.updateIndex(args.getOrNull(1))
                 if (res.success) TerminalCommandOutput(stdout = res.output)
-                else TerminalCommandOutput(stdout = res.output, stderr = res.error)
+                else TerminalCommandOutput(stdout = res.output, stderr = res.error, exitCode = 1)
             }
             "upgrade" -> {
                 val res = pkgManager.upgradeAll()
                 if (res.success) TerminalCommandOutput(stdout = res.output)
-                else TerminalCommandOutput(stdout = res.output, stderr = res.error)
+                else TerminalCommandOutput(stdout = res.output, stderr = res.error, exitCode = 1)
             }
             "install", "i", "add" -> {
                 val targets = args.drop(1).filterNot { it.startsWith("-") }
                 val res = pkgManager.install(targets)
                 if (res.success) TerminalCommandOutput(stdout = res.output)
-                else TerminalCommandOutput(stdout = res.output, stderr = res.error)
+                else TerminalCommandOutput(stdout = res.output, stderr = res.error, exitCode = 1)
             }
             "uninstall", "remove", "rm" -> {
                 val force = args.contains("--force") || args.contains("-f")
                 val targets = args.drop(1).filterNot { it.startsWith("-") }
                 val res = pkgManager.uninstall(targets, force = force)
                 if (res.success) TerminalCommandOutput(stdout = res.output)
-                else TerminalCommandOutput(stderr = res.error)
+                else TerminalCommandOutput(stderr = res.error, exitCode = 1)
             }
             "search" -> {
                 val q = args.drop(1).joinToString(" ")
@@ -96,9 +96,9 @@ internal object CommandToolHandlers {
                 }
             }
             "show" -> {
-                val target = args.getOrNull(1) ?: return TerminalCommandOutput(stderr = "Usage: pkg show <package>")
+                val target = args.getOrNull(1) ?: return TerminalCommandOutput(stderr = "Usage: pkg show <package>", exitCode = 1)
                 val meta = pkgManager.show(target)
-                    ?: return TerminalCommandOutput(stderr = "Package '$target' not found.")
+                    ?: return TerminalCommandOutput(stderr = "Package '$target' not found.", exitCode = 1)
                 TerminalCommandOutput(
                     stdout = buildString {
                         appendLine("Package: ${meta.name}")
@@ -115,10 +115,11 @@ internal object CommandToolHandlers {
             "repair", "fix" -> {
                 val res = pkgManager.repair(args.getOrNull(1))
                 if (res.success) TerminalCommandOutput(stdout = res.output)
-                else TerminalCommandOutput(stderr = res.error)
+                else TerminalCommandOutput(stderr = res.error, exitCode = 1)
             }
             else -> TerminalCommandOutput(
-                stderr = "Unknown pkg subcommand '$sub'. Try: update, upgrade, install, uninstall, search, list-installed, show, repair."
+                stderr = "Unknown pkg subcommand '$sub'. Try: update, upgrade, install, uninstall, search, list-installed, show, repair.",
+                exitCode = 1
             )
         }
     }

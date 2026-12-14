@@ -18,7 +18,13 @@ class InternalWorkspaceManager(
         val cleaned = subdir.trim()
             .replace("..", "")
             .trim('/')
-        return if (cleaned.isBlank() || cleaned == "." || cleaned.startsWith("jcode_")) {
+        return if (
+            cleaned.isBlank() ||
+            cleaned == "." ||
+            cleaned == "home" ||
+            cleaned == "usr" ||
+            cleaned.startsWith("jcode_")
+        ) {
             "workspaces"
         } else {
             cleaned
