@@ -7,11 +7,14 @@ import com.example.core.common.AppContainer
 import com.example.core.common.TokenRedactor
 import com.example.core.model.AuthMethod
 import com.example.core.model.DeviceFlowCodeState
+import android.net.Uri
+import com.example.core.model.CloneDestinationMode
 import com.example.core.model.GitAccount
 import com.example.core.model.GitHubWorkflowInfo
 import com.example.core.model.GitProvider
 import com.example.core.model.ProjectWorkspace
 import com.example.core.model.RemoteRepoInfo
+import com.example.core.model.WorkspaceStorageMode
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -297,6 +300,11 @@ class AccountsAndReposViewModel(
         remoteUrl: String,
         folderName: String,
         accountId: String?,
+        destinationMode: CloneDestinationMode = CloneDestinationMode.INTERNAL,
+        customSubdir: String = "",
+        safTreeUriString: String? = null,
+        createSafSubfolder: Boolean = true,
+        openSafAfterClone: Boolean = true,
         onCloned: (ProjectWorkspace) -> Unit
     ) {
         val cleanUrl = TokenRedactor.stripCredentialsFromUrl(remoteUrl)
@@ -304,12 +312,25 @@ class AccountsAndReposViewModel(
             _uiState.update { it.copy(errorMessage = "Only HTTPS/HTTP clone URLs are supported in base JCode.") }
             return
         }
+        if (destinationMode == CloneDestinationMode.EXTERNAL_APP_DATA && !container.internalWorkspaceManager.isExternalAppDataAvailable()) {
+            _uiState.update { it.copy(errorMessage = "External Android/data storage is unavailable on this device.") }
+            return
+        }
+        if (destinationMode == CloneDestinationMode.EXTERNAL_SAF && safTreeUriString.isNullOrBlank()) {
+            _uiState.update { it.copy(errorMessage = "Please select an external folder first.") }
+            return
+        }
         cloneCancelled = false
         cloneJob?.cancel()
         cloneJob = viewModelScope.launch {
             _uiState.update { it.copy(isCloning = true, cloneProgressText = "Preparing clone...", errorMessage = null) }
-            val subdir = container.settingsRepository.settingsFlow.first().defaultWorkspaceSubdir
-            val root = container.internalWorkspaceManager.getWorkspacesRoot(subdir)
+            val defaultSubdir = container.settingsRepository.settingsFlow.first().defaultWorkspaceSubdir
+            val effectiveSubdir = customSubdir.trim().ifBlank { defaultSubdir }
+            val storageMode = when (destinationMode) {
+                CloneDestinationMode.INTERNAL, CloneDestinationMode.EXTERNAL_SAF -> WorkspaceStorageMode.INTERNAL
+                CloneDestinationMode.EXTERNAL_APP_DATA -> WorkspaceStorageMode.EXTERNAL_APP_DATA
+            }
+            val root = container.internalWorkspaceManager.getWorkspacesRoot(effectiveSubdir, storageMode)
             val safeFolder = folderName.trim().ifBlank {
                 cleanUrl.substringAfterLast('/').removeSuffix(".git").ifBlank { "cloned-repo" }
             }.replace(Regex("[^A-Za-z0-9._-]"), "-")
@@ -329,21 +350,59 @@ class AccountsAndReposViewModel(
                 if (account != null) {
                     container.credentialStore.bindRemoteToAccount(cleanUrl, account.id)
                 }
-                val workspace = ProjectWorkspace(
+                val localWorkspace = ProjectWorkspace(
                     id = clonedDir.absolutePath,
                     name = clonedDir.name,
                     rootPathOrUri = clonedDir.absolutePath,
                     isExternalSaf = false,
-                    isGitRepo = true
+                    isGitRepo = true,
+                    storageMode = storageMode
                 )
+
+                var finalWorkspace = localWorkspace
+                if (destinationMode == CloneDestinationMode.EXTERNAL_SAF && !safTreeUriString.isNullOrBlank()) {
+                    _uiState.update { it.copy(cloneProgressText = "Syncing repository files to external folder...") }
+                    val safUri = Uri.parse(safTreeUriString)
+                    container.safWorkspaceManager.takePersistablePermission(safUri)
+                    val exportRes = container.safWorkspaceManager.exportInternalDirToSafTree(
+                        sourceDir = clonedDir,
+                        targetTreeUri = safUri,
+                        subfolderName = if (createSafSubfolder) safeFolder else null,
+                        onProgress = { msg -> _uiState.update { st -> st.copy(cloneProgressText = msg) } }
+                    )
+                    if (exportRes.isFailure) {
+                        _uiState.update {
+                            it.copy(
+                                isCloning = false,
+                                cloneProgressText = "",
+                                errorMessage = exportRes.exceptionOrNull()?.message ?: "Failed syncing to external folder."
+                            )
+                        }
+                        return@launch
+                    }
+                    val targetSafUri = exportRes.getOrThrow()
+                    container.settingsRepository.addSafWorkspaceUri(targetSafUri.toString())
+                    if (openSafAfterClone) {
+                        finalWorkspace = container.safWorkspaceManager.getWorkspaceForTreeUri(targetSafUri)
+                            ?: ProjectWorkspace(
+                                id = targetSafUri.toString(),
+                                name = if (createSafSubfolder) safeFolder else (container.safWorkspaceManager.getFolderDisplayName(safUri) ?: safeFolder),
+                                rootPathOrUri = targetSafUri.toString(),
+                                isExternalSaf = true,
+                                isGitRepo = false,
+                                storageMode = WorkspaceStorageMode.EXTERNAL_SAF
+                            )
+                    }
+                }
+
                 _uiState.update {
                     it.copy(
                         isCloning = false,
                         cloneProgressText = "",
-                        feedbackMessage = "Cloned '${workspace.name}'."
+                        feedbackMessage = "Cloned '${finalWorkspace.name}'."
                     )
                 }
-                onCloned(workspace)
+                onCloned(finalWorkspace)
             }.onFailure { err ->
                 _uiState.update {
                     it.copy(

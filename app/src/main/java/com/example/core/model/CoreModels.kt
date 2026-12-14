@@ -17,6 +17,13 @@ enum class WorkspaceStorageMode {
 }
 
 @Serializable
+enum class CloneDestinationMode {
+    INTERNAL,
+    EXTERNAL_APP_DATA,
+    EXTERNAL_SAF
+}
+
+@Serializable
 data class ProjectWorkspace(
     val id: String,
     val name: String,

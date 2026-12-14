@@ -20,6 +20,7 @@ import androidx.navigation.toRoute
 import com.example.core.common.AppContainer
 import com.example.core.common.LocalAppStrings
 import com.example.core.common.stringsFor
+import com.example.core.model.CloneDestinationMode
 import com.example.core.model.WorkspaceStorageMode
 import com.example.feature.accounts.AccountsAndReposViewModel
 import com.example.feature.accounts.CloneRepositoryScreen
@@ -74,6 +75,8 @@ fun JCodeRootApp(container: AppContainer) {
     val gitStatus by workspaceVm.gitStatus.collectAsStateWithLifecycle()
     val recentFiles by workspaceVm.recentFiles.collectAsStateWithLifecycle()
     val lspConfigs by workspaceVm.lspConfigs.collectAsStateWithLifecycle()
+    val lspInstallingProgress by workspaceVm.lspInstallingProgress.collectAsStateWithLifecycle()
+    val activeDiagnostics by workspaceVm.activeDiagnostics.collectAsStateWithLifecycle()
     val linuxState by workspaceVm.linuxModuleState.collectAsStateWithLifecycle()
 
     val gitUiState by gitVm.uiState.collectAsStateWithLifecycle()
@@ -125,6 +128,7 @@ fun JCodeRootApp(container: AppContainer) {
                         gitStatus = gitStatus,
                         recentFiles = recentFiles,
                         lspConfigs = lspConfigs,
+                        activeDiagnostics = activeDiagnostics,
                         linuxState = linuxState,
                         onSelectProject = workspaceVm::switchProject,
                         onCreateProject = workspaceVm::createProject,
@@ -421,15 +425,31 @@ fun JCodeRootApp(container: AppContainer) {
                 CloneRepositoryScreen(
                     initialUrl = args.initialUrl,
                     initialAccountId = args.accountId,
-                    workspaceDirDisplay = container.internalWorkspaceManager.getWorkspacesRoot(
-                        settings.defaultWorkspaceSubdir,
-                        currentDirectStorageMode
-                    ).absolutePath,
+                    defaultWorkspaceSubdir = settings.defaultWorkspaceSubdir,
+                    initialStorageMode = settings.workspaceStorageMode,
+                    externalAppDataAvailable = workspaceVm.isExternalAppDataAvailable(),
+                    getRootPathPreview = { mode, subdir ->
+                        val cleanSub = subdir.trim().ifBlank { settings.defaultWorkspaceSubdir }
+                        val storageMode = when (mode) {
+                            CloneDestinationMode.EXTERNAL_APP_DATA -> WorkspaceStorageMode.EXTERNAL_APP_DATA
+                            else -> WorkspaceStorageMode.INTERNAL
+                        }
+                        container.internalWorkspaceManager.getDisplayPath(cleanSub, storageMode)
+                    },
                     accounts = accounts,
                     uiState = accountsUiState,
                     onBack = { navController.popBackStack() },
-                    onClone = { url, folder, accId ->
-                        accountsVm.cloneRepository(url, folder, accId) { workspace ->
+                    onClone = { url, folder, accId, destMode, customSubdir, safUri, createSubfolder, openSaf ->
+                        accountsVm.cloneRepository(
+                            remoteUrl = url,
+                            folderName = folder,
+                            accountId = accId,
+                            destinationMode = destMode,
+                            customSubdir = customSubdir,
+                            safTreeUriString = safUri,
+                            createSafSubfolder = createSubfolder,
+                            openSafAfterClone = openSaf
+                        ) { workspace ->
                             workspaceVm.refreshProjects()
                             workspaceVm.switchProject(workspace, openDefaultFile = true)
                             navController.popBackStack(WorkspaceRoute, inclusive = false)
@@ -492,15 +512,28 @@ fun JCodeRootApp(container: AppContainer) {
             composable<LspManagerRoute> {
                 LspManagerScreen(
                     configs = lspConfigs,
+                    installingProgress = lspInstallingProgress,
                     appLanguage = settings.appLanguage,
                     storageUsedBytes = container.lspManager.getModuleStorageBytes(),
                     getServerDirPath = container.lspManager::getServerDirectoryPath,
                     onRescan = container.lspManager::rescanServers,
+                    onInstallServer = { lang, url ->
+                        scope.launch { container.lspManager.installServer(lang, url) }
+                    },
+                    onUpdateServer = { lang ->
+                        scope.launch { container.lspManager.updateServer(lang) }
+                    },
+                    onUninstallServer = { lang ->
+                        scope.launch { container.lspManager.uninstallServer(lang) }
+                    },
                     onToggleServer = { lang, enabled ->
                         scope.launch { container.lspManager.toggleServer(lang, enabled, lspConfigs) }
                     },
                     onUpdateCommand = { lang, cmd ->
                         scope.launch { container.lspManager.updateCommand(lang, cmd, lspConfigs) }
+                    },
+                    onUpdateCustomUrl = { lang, url ->
+                        scope.launch { container.lspManager.updateCustomPackageUrl(lang, url, lspConfigs) }
                     },
                     onBack = { navController.popBackStack() }
                 )
@@ -509,6 +542,20 @@ fun JCodeRootApp(container: AppContainer) {
             composable<LinuxModuleRoute> {
                 LinuxModuleScreen(
                     state = linuxState,
+                    levelSpecs = container.linuxRuntimeManager.levelSpecs,
+                    appLanguage = settings.appLanguage,
+                    onInstallLevel = { lvl, url ->
+                        scope.launch { container.linuxRuntimeManager.installLevel(lvl, url) }
+                    },
+                    onActivateLevel = { lvl ->
+                        scope.launch { container.linuxRuntimeManager.activateLevel(lvl) }
+                    },
+                    onUninstallLevel = { lvl ->
+                        scope.launch { container.linuxRuntimeManager.uninstallLevel(lvl) }
+                    },
+                    onSaveArchiveUrl = { lvl, url ->
+                        scope.launch { container.linuxRuntimeManager.saveArchiveUrl(lvl, url) }
+                    },
                     onSetConsent = { granted ->
                         scope.launch { container.linuxRuntimeManager.setRuntimeConsent(granted, linuxState) }
                     },

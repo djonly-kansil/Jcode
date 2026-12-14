@@ -1,9 +1,11 @@
 package com.example.feature.settings
 
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -15,23 +17,27 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.HelpOutline
-import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -39,7 +45,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -51,36 +56,78 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.core.common.LocalAppStrings
 import com.example.core.model.AppLanguage
-import com.example.core.model.LinuxModuleState
+import com.example.core.model.LspCompatibilityStatus
 import com.example.core.model.LspInstallStatus
 import com.example.core.model.LspServerConfig
 import com.example.ui.theme.JetBrainsMono
+import com.example.ui.theme.LocalJCodeColors
 import kotlinx.coroutines.launch
+
+private enum class LspFilterTab {
+    ALL,
+    INSTALLED,
+    ACTIVE
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LspManagerScreen(
     configs: List<LspServerConfig>,
+    installingProgress: Map<String, Float>,
     appLanguage: AppLanguage,
     storageUsedBytes: Long,
     getServerDirPath: (String) -> String,
     onRescan: () -> Int,
+    onInstallServer: (String, String) -> Unit,
+    onUpdateServer: (String) -> Unit,
+    onUninstallServer: (String) -> Unit,
     onToggleServer: (String, Boolean) -> Unit,
     onUpdateCommand: (String, String) -> Unit,
+    onUpdateCustomUrl: (String, String) -> Unit,
     onBack: () -> Unit
 ) {
     val strings = LocalAppStrings.current
     val isIndonesian = appLanguage == AppLanguage.INDONESIAN
     var editingServer by remember { mutableStateOf<LspServerConfig?>(null) }
-    var explainingServer by remember { mutableStateOf<LspServerConfig?>(null) }
+    var searchQuery by remember { mutableStateOf("") }
+    var selectedFilter by remember { mutableStateOf(LspFilterTab.ALL) }
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+
+    val installedCount = configs.count {
+        it.installStatus == LspInstallStatus.INSTALLED || it.installStatus == LspInstallStatus.UPDATE_AVAILABLE
+    }
+    val enabledCount = configs.count {
+        it.isEnabled && (it.installStatus == LspInstallStatus.INSTALLED || it.installStatus == LspInstallStatus.UPDATE_AVAILABLE)
+    }
+
+    val filteredConfigs = remember(configs, searchQuery, selectedFilter) {
+        val needle = searchQuery.trim().lowercase()
+        configs.filter { cfg ->
+            val matchesFilter = when (selectedFilter) {
+                LspFilterTab.ALL -> true
+                LspFilterTab.INSTALLED ->
+                    cfg.installStatus == LspInstallStatus.INSTALLED ||
+                        cfg.installStatus == LspInstallStatus.UPDATE_AVAILABLE
+                LspFilterTab.ACTIVE ->
+                    cfg.isEnabled && (
+                        cfg.installStatus == LspInstallStatus.INSTALLED ||
+                            cfg.installStatus == LspInstallStatus.UPDATE_AVAILABLE
+                        )
+            }
+            val matchesQuery = needle.isBlank() ||
+                cfg.languageName.lowercase().contains(needle) ||
+                cfg.displayName.lowercase().contains(needle) ||
+                cfg.languageId.lowercase().contains(needle)
+            matchesFilter && matchesQuery
+        }
+    }
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -91,7 +138,18 @@ fun LspManagerScreen(
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = strings.back)
                     }
                 },
-                title = { Text(strings.lspTitle) }
+                title = { Text(strings.lspTitle) },
+                actions = {
+                    IconButton(
+                        onClick = {
+                            onRescan()
+                            scope.launch { snackbarHostState.showSnackbar(strings.lspRescanDone) }
+                        },
+                        modifier = Modifier.testTag("lsp_rescan_btn")
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = strings.lspRescanBtn)
+                    }
+                }
             )
         }
     ) { innerPadding ->
@@ -108,221 +166,120 @@ fun LspManagerScreen(
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(verticalAlignment = Alignment.Top) {
-                            Icon(Icons.Default.Info, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(
-                                    "${strings.lspOverviewBanner} (${storageUsedBytes / 1024} KB)",
-                                    style = MaterialTheme.typography.bodySmall
-                                )
-                                Text(
-                                    strings.lspLocalFeaturesNote,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                            }
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                onRescan()
-                                scope.launch {
-                                    snackbarHostState.showSnackbar(strings.lspRescanDone)
-                                }
-                            },
-                            modifier = Modifier.testTag("lsp_rescan_btn")
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(strings.lspMarketplaceSubtitle, style = MaterialTheme.typography.bodySmall)
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(strings.lspRescanBtn)
+                            MarketplaceSummaryChip("$installedCount ${strings.lspInstalledCountBadge}")
+                            MarketplaceSummaryChip("$enabledCount ${strings.lspEnabledCountBadge}")
+                            MarketplaceSummaryChip("${storageUsedBytes / 1024} KB")
                         }
                     }
                 }
             }
 
-            items(configs, key = { it.languageId }) { cfg ->
-                val isInstalled = cfg.installStatus == LspInstallStatus.INSTALLED
-                val blockerText = if (isIndonesian) {
-                    cfg.blockerReasonId.ifBlank { cfg.notes }
-                } else {
-                    cfg.blockerReasonEn.ifBlank { cfg.notes }
-                }
+            item {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text(strings.lspSearchPlaceholder) },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { searchQuery = "" }) {
+                                Icon(Icons.Default.Close, contentDescription = strings.close)
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("lsp_search_input")
+                )
+            }
 
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-                    modifier = Modifier.testTag("lsp_card_${cfg.languageId}")
+            item {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth().padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    FilterChip(
+                        selected = selectedFilter == LspFilterTab.ALL,
+                        onClick = { selectedFilter = LspFilterTab.ALL },
+                        label = { Text("${strings.lspFilterAll} (${configs.size})") }
+                    )
+                    FilterChip(
+                        selected = selectedFilter == LspFilterTab.INSTALLED,
+                        onClick = { selectedFilter = LspFilterTab.INSTALLED },
+                        label = { Text("${strings.lspFilterInstalled} ($installedCount)") }
+                    )
+                    FilterChip(
+                        selected = selectedFilter == LspFilterTab.ACTIVE,
+                        onClick = { selectedFilter = LspFilterTab.ACTIVE },
+                        label = { Text("${strings.lspFilterActive} ($enabledCount)") }
+                    )
+                }
+            }
+
+            if (filteredConfigs.isEmpty()) {
+                item {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                                Icon(Icons.Default.Code, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Column {
-                                    Text(cfg.displayName, style = MaterialTheme.typography.titleSmall)
-                                    Text(
-                                        if (isInstalled) strings.lspStatusReady else strings.lspStatusBlocked,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (isInstalled) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error
-                                    )
-                                }
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .clickable(enabled = !isInstalled) {
-                                        explainingServer = cfg
-                                        scope.launch {
-                                            snackbarHostState.showSnackbar(strings.lspBlockedBannerMessage)
-                                        }
-                                    }
-                            ) {
-                                Switch(
-                                    checked = cfg.isEnabled && isInstalled,
-                                    enabled = isInstalled,
-                                    onCheckedChange = { onToggleServer(cfg.languageId, it) },
-                                    modifier = Modifier.testTag("lsp_switch_${cfg.languageId}")
-                                )
-                            }
-                        }
-
-                        if (!isInstalled && blockerText.isNotBlank()) {
-                            Surface(
-                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f),
-                                shape = RoundedCornerShape(8.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable { explainingServer = cfg }
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(10.dp),
-                                    verticalAlignment = Alignment.Top
-                                ) {
-                                    Icon(
-                                        Icons.Default.ErrorOutline,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.error,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        Text(
-                                            strings.lspWhyBlockedTitle,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = MaterialTheme.colorScheme.onErrorContainer
-                                        )
-                                        Text(
-                                            blockerText,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onErrorContainer
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
                         Text(
-                            "${strings.lspLaunchCommandLabel}: ${cfg.serverCommand}",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = JetBrainsMono,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            strings.lspNoPackagesMatch,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(16.dp)
                         )
-
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (!isInstalled) {
-                                OutlinedButton(
-                                    onClick = { explainingServer = cfg },
-                                    modifier = Modifier.testTag("lsp_explain_btn_${cfg.languageId}")
-                                ) {
-                                    Icon(Icons.Default.HelpOutline, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(strings.lspWhyCannotEnableBtn)
-                                }
-                            }
-                            OutlinedButton(onClick = { editingServer = cfg }) {
-                                Text(strings.lspConfigureBtn)
-                            }
-                        }
                     }
+                }
+            } else {
+                items(filteredConfigs, key = { it.languageId }) { cfg ->
+                    LspMarketplacePackageCard(
+                        cfg = cfg,
+                        installProgress = installingProgress[cfg.languageId],
+                        isIndonesian = isIndonesian,
+                        onInstall = {
+                            onInstallServer(cfg.languageId, cfg.customPackageUrl)
+                            scope.launch {
+                                snackbarHostState.showSnackbar("${strings.lspInstallBtn}: ${cfg.displayName}")
+                            }
+                        },
+                        onUpdate = {
+                            onUpdateServer(cfg.languageId)
+                            scope.launch {
+                                snackbarHostState.showSnackbar("${strings.lspUpdateBtn}: ${cfg.displayName}")
+                            }
+                        },
+                        onUninstall = {
+                            onUninstallServer(cfg.languageId)
+                            scope.launch {
+                                snackbarHostState.showSnackbar("${strings.lspUninstallBtn}: ${cfg.displayName}")
+                            }
+                        },
+                        onEnable = { onToggleServer(cfg.languageId, true) },
+                        onDisable = { onToggleServer(cfg.languageId, false) },
+                        onConfigure = { editingServer = cfg }
+                    )
                 }
             }
         }
     }
 
-    explainingServer?.let { server ->
-        val why = if (isIndonesian) server.blockerReasonId.ifBlank { server.notes } else server.blockerReasonEn.ifBlank { server.notes }
-        val how = if (isIndonesian) server.setupStepsId else server.setupStepsEn
-        val dirPath = getServerDirPath(server.languageId)
-        AlertDialog(
-            onDismissRequest = { explainingServer = null },
-            title = { Text("${strings.lspDialogTitlePrefix}: ${server.displayName}") },
-            text = {
-                Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(strings.lspDialogWhyLabel, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.error)
-                    Text(why, style = MaterialTheme.typography.bodySmall)
-
-                    Text(strings.lspStoragePathLabel, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        shape = RoundedCornerShape(6.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            dirPath,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = JetBrainsMono,
-                            modifier = Modifier.padding(8.dp)
-                        )
-                    }
-
-                    if (how.isNotBlank()) {
-                        Text(strings.lspDialogHowLabel, style = MaterialTheme.typography.labelLarge)
-                        Text(how, style = MaterialTheme.typography.bodySmall)
-                    }
-
-                    Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(strings.lspDialogOfflineWorkingLabel, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                            Text(strings.lspDialogOfflineWorkingBody, style = MaterialTheme.typography.bodySmall)
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    onRescan()
-                    explainingServer = null
-                }) { Text(strings.lspRescanBtn) }
-            },
-            dismissButton = {
-                TextButton(onClick = { explainingServer = null }) { Text(strings.close) }
-            }
-        )
-    }
-
     editingServer?.let { server ->
         var cmd by remember(server) { mutableStateOf(server.serverCommand) }
+        var customUrl by remember(server) { mutableStateOf(server.customPackageUrl) }
         AlertDialog(
             onDismissRequest = { editingServer = null },
-            title = { Text("${strings.lspConfigureBtn}: ${server.displayName}") },
+            title = { Text("${strings.lspConfigureBtn}: ${server.languageName.ifBlank { server.languageId }}") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
                         value = cmd,
                         onValueChange = { cmd = it },
@@ -330,9 +287,18 @@ fun LspManagerScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    OutlinedTextField(
+                        value = customUrl,
+                        onValueChange = { customUrl = it },
+                        label = { Text(strings.lspCustomPackageUrlLabel) },
+                        placeholder = { Text("https://.../lsp-package.tar.gz") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                     Text(
                         "${strings.lspStoragePathLabel}: ${getServerDirPath(server.languageId)}",
-                        style = MaterialTheme.typography.bodySmall,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = JetBrainsMono,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
@@ -340,6 +306,7 @@ fun LspManagerScreen(
             confirmButton = {
                 TextButton(onClick = {
                     onUpdateCommand(server.languageId, cmd)
+                    onUpdateCustomUrl(server.languageId, customUrl)
                     editingServer = null
                 }) { Text(strings.save) }
             },
@@ -348,71 +315,238 @@ fun LspManagerScreen(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun LinuxModuleScreen(
-    state: LinuxModuleState,
-    onSetConsent: (Boolean) -> Unit,
-    onClearStorage: () -> Unit,
-    onBack: () -> Unit
+private fun LspMarketplacePackageCard(
+    cfg: LspServerConfig,
+    installProgress: Float?,
+    isIndonesian: Boolean,
+    onInstall: () -> Unit,
+    onUpdate: () -> Unit,
+    onUninstall: () -> Unit,
+    onEnable: () -> Unit,
+    onDisable: () -> Unit,
+    onConfigure: () -> Unit
 ) {
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                    }
-                },
-                title = { Text("Optional Linux Runtime") }
-            )
-        }
-    ) { innerPadding ->
+    val strings = LocalAppStrings.current
+    val semanticColors = LocalJCodeColors.current
+    val isInstalled = cfg.installStatus == LspInstallStatus.INSTALLED ||
+        cfg.installStatus == LspInstallStatus.UPDATE_AVAILABLE
+    val isInstalling = cfg.installStatus == LspInstallStatus.INSTALLING || installProgress != null
+
+    val compatLabel = when (cfg.compatibilityStatus) {
+        LspCompatibilityStatus.FULLY_COMPATIBLE -> strings.lspCompatFull
+        LspCompatibilityStatus.RUNTIME_BRIDGED -> strings.lspCompatBridged
+        LspCompatibilityStatus.EXPERIMENTAL_TOOLCHAIN -> strings.lspCompatExperimental
+    }
+    val compatColor = when (cfg.compatibilityStatus) {
+        LspCompatibilityStatus.FULLY_COMPATIBLE -> semanticColors.added
+        LspCompatibilityStatus.RUNTIME_BRIDGED -> MaterialTheme.colorScheme.primary
+        LspCompatibilityStatus.EXPERIMENTAL_TOOLCHAIN -> semanticColors.modified
+    }
+    val compatNote = if (isIndonesian) cfg.compatibilityNoteId else cfg.compatibilityNoteEn
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        border = if (isInstalled && cfg.isEnabled) {
+            BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
+        } else {
+            null
+        },
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("lsp_card_${cfg.languageId}")
+    ) {
         Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            modifier = Modifier.fillMaxWidth().padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
-                Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.Terminal, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(state.activeRuntimeName, style = MaterialTheme.typography.titleMedium)
+            // Header: Language Name + Server Name + Config icon
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                    Icon(Icons.Default.Code, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Column {
+                        Text(
+                            text = cfg.languageName.ifBlank { cfg.languageId.uppercase() },
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "${strings.lspServerNameLabel}: ${cfg.displayName}",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontFamily = JetBrainsMono,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
-                    Text(state.statusDetail, style = MaterialTheme.typography.bodySmall)
-                    Text(
-                        "Root Access Required: No · Separate Storage: ${state.storageUsedBytes / 1024} KB",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary
-                    )
+                }
+                IconButton(onClick = onConfigure) {
+                    Icon(Icons.Default.Settings, contentDescription = strings.lspConfigureBtn)
                 }
             }
 
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
-                Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("On-Demand Extension Policy", style = MaterialTheme.typography.titleSmall)
-                    Text(
-                        "JCode keeps its base APK lightweight without bundling a Linux distribution. Built-in file and JGit commands work immediately without root.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = state.permissionGranted, onCheckedChange = onSetConsent)
-                        Text("Allow optional user-space runtime storage", style = MaterialTheme.typography.bodySmall)
-                    }
-                    OutlinedButton(
-                        onClick = onClearStorage,
-                        enabled = state.storageUsedBytes > 0L
+            // 6 Required Metadata Fields clearly displayed
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    MetadataRow(strings.lspLanguageNameLabel, cfg.languageName.ifBlank { cfg.languageId })
+                    MetadataRow(strings.lspServerNameLabel, "${cfg.displayName} (v${cfg.latestVersion})")
+                    MetadataRow(strings.lspDownloadSizeLabel, "${cfg.downloadSizeMb} MB")
+                    MetadataRow(strings.lspInstalledSizeLabel, "${cfg.installedSizeMb} MB")
+                    MetadataRow(strings.lspRequiredRuntimeLabel, cfg.requiredRuntime)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(Icons.Default.Delete, contentDescription = null)
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Clear Optional Runtime Storage")
+                        Text(
+                            strings.lspAndroidCompatLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Surface(
+                            color = compatColor.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = compatLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = compatColor,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (compatNote.isNotBlank()) {
+                Text(
+                    text = compatNote,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            if (isInstalling) {
+                LinearProgressIndicator(
+                    progress = { (installProgress ?: 0.3f).coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text(strings.lspInstallingBtn, style = MaterialTheme.typography.labelSmall)
+            } else {
+                // Action Buttons: Install / Update / Uninstall / Enable / Disable
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (!isInstalled) {
+                        Button(
+                            onClick = onInstall,
+                            modifier = Modifier.testTag("lsp_install_btn_${cfg.languageId}")
+                        ) {
+                            Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(strings.lspInstallBtn)
+                        }
+                    } else {
+                        if (cfg.isEnabled) {
+                            OutlinedButton(
+                                onClick = onDisable,
+                                modifier = Modifier.testTag("lsp_disable_btn_${cfg.languageId}")
+                            ) {
+                                Icon(Icons.Default.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(strings.lspDisableBtn)
+                            }
+                        } else {
+                            Button(
+                                onClick = onEnable,
+                                modifier = Modifier.testTag("lsp_enable_btn_${cfg.languageId}")
+                            ) {
+                                Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(strings.lspEnableBtn)
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = onUpdate,
+                            modifier = Modifier.testTag("lsp_update_btn_${cfg.languageId}")
+                        ) {
+                            Icon(Icons.Default.SystemUpdate, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(strings.lspUpdateBtn)
+                        }
+
+                        OutlinedButton(
+                            onClick = onUninstall,
+                            modifier = Modifier.testTag("lsp_uninstall_btn_${cfg.languageId}")
+                        ) {
+                            Icon(
+                                Icons.Default.Delete,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(strings.lspUninstallBtn, color = MaterialTheme.colorScheme.error)
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun MetadataRow(label: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.Top
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(end = 10.dp)
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.labelSmall,
+            fontFamily = JetBrainsMono,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun MarketplaceSummaryChip(text: String) {
+    Surface(
+        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+        shape = RoundedCornerShape(999.dp)
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onPrimaryContainer,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+        )
     }
 }

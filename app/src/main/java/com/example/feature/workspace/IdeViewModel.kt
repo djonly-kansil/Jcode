@@ -11,6 +11,7 @@ import com.example.core.model.FileNode
 import com.example.core.model.GitStatusSnapshot
 import com.example.core.model.IdeSettings
 import com.example.core.model.LinuxModuleState
+import com.example.core.model.LspDiagnostic
 import com.example.core.model.LspServerConfig
 import com.example.core.model.PreviewConsoleEntry
 import com.example.core.model.ProjectWorkspace
@@ -24,6 +25,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -94,6 +96,19 @@ class IdeWorkspaceViewModel(
 
     val lspConfigs: StateFlow<List<LspServerConfig>> = container.lspManager.configsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val lspInstallingProgress: StateFlow<Map<String, Float>> = container.lspManager.installingProgress
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
+
+    val activeDiagnostics: StateFlow<List<LspDiagnostic>> = combine(_uiState, lspConfigs) { state, configs ->
+        val tab = state.activeTab ?: return@combine emptyList()
+        container.lspManager.getDiagnosticsForContent(
+            filePath = tab.relativePath,
+            fileName = tab.fileName,
+            content = tab.content,
+            configs = configs
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val linuxModuleState: StateFlow<LinuxModuleState> = container.linuxRuntimeManager.stateFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), LinuxModuleState())
@@ -658,12 +673,14 @@ class IdeWorkspaceViewModel(
 
         viewModelScope.launch {
             val s = settings.value
-            val out = container.commandEngine.execute(
+            val currentLevel = linuxModuleState.value.activeTerminalLevel
+            val out = container.commandEngine.executeWithLevel(
                 commandLine = commandLine,
                 projectRoot = rootDir,
                 currentDir = cwd,
                 gitAuthorName = s.gitUserName,
-                gitAuthorEmail = s.gitUserEmail
+                gitAuthorEmail = s.gitUserEmail,
+                activeLevel = currentLevel
             )
             if (out.clearScreen) {
                 _uiState.update { it.copy(terminalLines = emptyList(), isTerminalRunning = false) }
@@ -682,6 +699,9 @@ class IdeWorkspaceViewModel(
                     terminalCwdPath = out.newWorkingDir?.absolutePath ?: state.terminalCwdPath,
                     isTerminalRunning = false
                 )
+            }
+            out.openEditorFilePath?.let { pathToOpen ->
+                openFileByPath(pathToOpen)
             }
             refreshExplorerTree()
             if (out.gitModified) {

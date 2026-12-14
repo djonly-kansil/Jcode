@@ -90,6 +90,7 @@ import com.example.core.model.FileNode
 import com.example.core.model.GitStatusSnapshot
 import com.example.core.model.IdeSettings
 import com.example.core.model.LinuxModuleState
+import com.example.core.model.LspDiagnostic
 import com.example.core.model.LspInstallStatus
 import com.example.core.model.LspServerConfig
 import com.example.core.model.ProjectWorkspace
@@ -114,6 +115,7 @@ fun IdeWorkspaceScreen(
     gitStatus: GitStatusSnapshot,
     recentFiles: List<String>,
     lspConfigs: List<LspServerConfig>,
+    activeDiagnostics: List<LspDiagnostic>,
     linuxState: LinuxModuleState,
     onSelectProject: (ProjectWorkspace) -> Unit,
     onCreateProject: (String, InternalWorkspaceManager.ProjectTemplate) -> Unit,
@@ -460,12 +462,14 @@ fun IdeWorkspaceScreen(
                             uiState = uiState,
                             terminalFontSizeSp = settings.terminalFontSizeSp,
                             lspConfigs = lspConfigs,
+                            activeDiagnostics = activeDiagnostics,
                             linuxState = linuxState,
                             onSelectTab = { onToggleBottomPanel(it) },
                             onClose = { onToggleBottomPanel(null) },
                             onRunCommand = onRunTerminalCommand,
                             onClearConsole = onClearPreviewConsole,
-                            onOpenLspManager = onNavigateLspManager
+                            onOpenLspManager = onNavigateLspManager,
+                            onOpenTerminalLevels = onNavigateLinuxModule
                         )
                     }
                 }
@@ -623,12 +627,14 @@ private fun CollapsibleBottomPanel(
     uiState: IdeWorkspaceUiState,
     terminalFontSizeSp: Int,
     lspConfigs: List<LspServerConfig>,
+    activeDiagnostics: List<LspDiagnostic>,
     linuxState: LinuxModuleState,
     onSelectTab: (BottomPanelTab) -> Unit,
     onClose: () -> Unit,
     onRunCommand: (String) -> Unit,
     onClearConsole: () -> Unit,
-    onOpenLspManager: () -> Unit
+    onOpenLspManager: () -> Unit,
+    onOpenTerminalLevels: () -> Unit
 ) {
     val strings = LocalAppStrings.current
     var commandText by remember { mutableStateOf("") }
@@ -682,9 +688,37 @@ private fun CollapsibleBottomPanel(
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState())
                             .padding(horizontal = 8.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        listOf("help", "ls", "git status", "git log", "clear").forEach { shortcut ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            shape = RoundedCornerShape(6.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(onClick = onOpenTerminalLevels)
+                                .testTag("terminal_level_badge_btn")
+                        ) {
+                            Text(
+                                text = linuxState.activeRuntimeName,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                        val quickCmds = buildList {
+                            add("help")
+                            add("level")
+                            add("ls")
+                            add("git status")
+                            if (linuxState.activeTerminalLevel >= 2) add("curl -I https://example.com")
+                            if (linuxState.activeTerminalLevel >= 3) add("php -v")
+                            if (linuxState.activeTerminalLevel >= 4) add("clangd")
+                            if (linuxState.activeTerminalLevel >= 5) add("uname")
+                            add("clear")
+                        }
+                        quickCmds.forEach { shortcut ->
                             Surface(
                                 color = MaterialTheme.colorScheme.surfaceVariant,
                                 shape = RoundedCornerShape(6.dp),
@@ -699,12 +733,6 @@ private fun CollapsibleBottomPanel(
                                 )
                             }
                         }
-                        Text(
-                            text = linuxState.activeRuntimeName,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.align(Alignment.CenterVertically).padding(start = 6.dp)
-                        )
                     }
 
                     LazyColumn(
@@ -807,20 +835,63 @@ private fun CollapsibleBottomPanel(
                 }
 
                 BottomPanelTab.PROBLEMS -> {
-                    val activeLspCount = lspConfigs.count { it.installStatus == LspInstallStatus.INSTALLED && it.isEnabled }
-                    Column(modifier = Modifier.fillMaxSize().padding(14.dp)) {
-                        Text(
-                            text = if (activeLspCount == 0) {
-                                strings.noLspProblemsMessage
-                            } else {
-                                "$activeLspCount ${strings.activeLspProblemsMessage}"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        TextButton(onClick = onOpenLspManager) {
-                            Text(strings.openLspManager)
+                    val activeLspCount = lspConfigs.count {
+                        (it.installStatus == LspInstallStatus.INSTALLED || it.installStatus == LspInstallStatus.UPDATE_AVAILABLE) && it.isEnabled
+                    }
+                    Column(modifier = Modifier.fillMaxSize().padding(12.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = when {
+                                    activeLspCount == 0 -> strings.noLspProblemsMessage
+                                    activeDiagnostics.isEmpty() -> "$activeLspCount ${strings.activeLspProblemsMessage}"
+                                    else -> "${activeDiagnostics.size} issue(s) · $activeLspCount active LSP"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = onOpenLspManager) {
+                                Text(strings.openLspManager)
+                            }
+                        }
+                        if (activeDiagnostics.isNotEmpty()) {
+                            LazyColumn(
+                                modifier = Modifier.weight(1f).fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                items(activeDiagnostics) { diag ->
+                                    val isErr = diag.severity.equals("ERROR", true)
+                                    val color = if (isErr) LocalJCodeColors.current.deleted else LocalJCodeColors.current.modified
+                                    Surface(
+                                        color = color.copy(alpha = 0.12f),
+                                        shape = RoundedCornerShape(6.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = "[${diag.severity}]",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = color
+                                            )
+                                            Text(
+                                                text = "${diag.filePath}:${diag.line}:${diag.column} — ${diag.message} (${diag.source})",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontFamily = JetBrainsMono,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

@@ -167,4 +167,54 @@ class SafWorkspaceManager(private val context: Context) {
             copied
         }
     }
+
+    fun getFolderDisplayName(treeUri: Uri): String? {
+        return DocumentFile.fromTreeUri(context, treeUri)?.name
+    }
+
+    suspend fun exportInternalDirToSafTree(
+        sourceDir: File,
+        targetTreeUri: Uri,
+        subfolderName: String? = null,
+        onProgress: (String) -> Unit = {}
+    ): Result<Uri> = withContext(Dispatchers.IO) {
+        runCatching {
+            val rootDoc = DocumentFile.fromTreeUri(context, targetTreeUri)
+                ?: error("Selected external SAF folder is unavailable.")
+            val destRoot = if (!subfolderName.isNullOrBlank()) {
+                rootDoc.findFile(subfolderName)?.takeIf { it.isDirectory }
+                    ?: rootDoc.createDirectory(subfolderName)
+                    ?: error("Unable to create '$subfolderName' inside external folder.")
+            } else {
+                rootDoc
+            }
+            var copiedFiles = 0
+            fun copyRecursive(localDir: File, targetDoc: DocumentFile) {
+                val children = localDir.listFiles() ?: return
+                for (child in children) {
+                    if (child.name == ".git") continue
+                    if (child.isDirectory) {
+                        val existingSub = targetDoc.findFile(child.name)?.takeIf { it.isDirectory }
+                        val nextDoc = existingSub ?: targetDoc.createDirectory(child.name)
+                            ?: error("Failed to create folder '${child.name}' in SAF storage.")
+                        copyRecursive(child, nextDoc)
+                    } else {
+                        targetDoc.findFile(child.name)?.takeIf { it.isFile }?.delete()
+                        val createdFile = targetDoc.createFile("application/octet-stream", child.name)
+                            ?: error("Failed to create file '${child.name}' in SAF storage.")
+                        context.contentResolver.openOutputStream(createdFile.uri, "wt")?.use { out ->
+                            child.inputStream().use { input -> input.copyTo(out) }
+                        } ?: error("Unable to write '${child.name}' to SAF storage.")
+                        copiedFiles++
+                        if (copiedFiles % 10 == 0) {
+                            onProgress("Synced $copiedFiles files to external folder...")
+                        }
+                    }
+                }
+            }
+            copyRecursive(sourceDir, destRoot)
+            onProgress("Synced $copiedFiles files to external folder.")
+            destRoot.uri
+        }
+    }
 }

@@ -1,5 +1,10 @@
 package com.example.feature.accounts
 
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -16,13 +21,17 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.SdStorage
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -49,14 +58,20 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.documentfile.provider.DocumentFile
+import com.example.core.common.LocalAppStrings
+import com.example.core.model.CloneDestinationMode
 import com.example.core.model.GitAccount
 import com.example.core.model.GitProvider
 import com.example.core.model.ProjectWorkspace
 import com.example.core.model.RemoteRepoInfo
+import com.example.core.model.WorkspaceStorageMode
 import com.example.network.GitProviderClient
+import com.example.ui.theme.JetBrainsMono
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -360,14 +375,28 @@ private fun CreateRemoteRepoDialog(
 fun CloneRepositoryScreen(
     initialUrl: String,
     initialAccountId: String?,
-    workspaceDirDisplay: String,
+    defaultWorkspaceSubdir: String,
+    initialStorageMode: WorkspaceStorageMode,
+    externalAppDataAvailable: Boolean,
+    getRootPathPreview: (CloneDestinationMode, String) -> String,
     accounts: List<GitAccount>,
     uiState: AccountsAndReposUiState,
     onBack: () -> Unit,
-    onClone: (url: String, folderName: String, accountId: String?) -> Unit,
+    onClone: (
+        url: String,
+        folderName: String,
+        accountId: String?,
+        destinationMode: CloneDestinationMode,
+        customSubdir: String,
+        safTreeUriString: String?,
+        createSafSubfolder: Boolean,
+        openSafAfterClone: Boolean
+    ) -> Unit,
     onCancelClone: () -> Unit,
     onOpenAccounts: () -> Unit
 ) {
+    val strings = LocalAppStrings.current
+    val context = LocalContext.current
     var repoUrl by remember(initialUrl) { mutableStateOf(initialUrl) }
     var folderName by remember(initialUrl) {
         mutableStateOf(
@@ -376,15 +405,48 @@ fun CloneRepositoryScreen(
     }
     var selectedAccountId by remember(initialAccountId) { mutableStateOf(initialAccountId) }
 
+    val initialDestMode = remember(initialStorageMode, externalAppDataAvailable) {
+        when (initialStorageMode) {
+            WorkspaceStorageMode.EXTERNAL_APP_DATA ->
+                if (externalAppDataAvailable) CloneDestinationMode.EXTERNAL_APP_DATA else CloneDestinationMode.INTERNAL
+            WorkspaceStorageMode.EXTERNAL_SAF -> CloneDestinationMode.EXTERNAL_SAF
+            WorkspaceStorageMode.INTERNAL -> CloneDestinationMode.INTERNAL
+        }
+    }
+    var destinationMode by remember { mutableStateOf(initialDestMode) }
+    var customSubdir by remember(defaultWorkspaceSubdir) { mutableStateOf(defaultWorkspaceSubdir) }
+    var selectedSafUri by remember { mutableStateOf<Uri?>(null) }
+    var selectedSafFolderName by remember { mutableStateOf("") }
+    var createSafSubfolder by remember { mutableStateOf(true) }
+    var openSafAfterClone by remember { mutableStateOf(true) }
+
+    val safFolderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }
+            selectedSafUri = treeUri
+            selectedSafFolderName = DocumentFile.fromTreeUri(context, treeUri)?.name
+                ?: treeUri.lastPathSegment
+                ?: "External Folder"
+            destinationMode = CloneDestinationMode.EXTERNAL_SAF
+        }
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = strings.back)
                     }
                 },
-                title = { Text("Clone Repository") }
+                title = { Text(strings.cloneTitle) }
             )
         }
     ) { innerPadding ->
@@ -392,6 +454,7 @@ fun CloneRepositoryScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -417,11 +480,147 @@ fun CloneRepositoryScreen(
                 modifier = Modifier.fillMaxWidth().testTag("clone_folder_input")
             )
 
-            Text(
-                text = "Local destination: $workspaceDirDisplay/${folderName.ifBlank { "<repo>" }}",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            // Workspace & Folder Choice Section
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(strings.cloneWorkspaceChoiceLabel, style = MaterialTheme.typography.titleSmall)
+
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = destinationMode == CloneDestinationMode.INTERNAL,
+                            onClick = { destinationMode = CloneDestinationMode.INTERNAL },
+                            leadingIcon = {
+                                Icon(Icons.Default.PhoneAndroid, contentDescription = null, modifier = Modifier.size(16.dp))
+                            },
+                            label = { Text(strings.cloneInternalOption) },
+                            modifier = Modifier.testTag("clone_dest_internal")
+                        )
+                        FilterChip(
+                            selected = destinationMode == CloneDestinationMode.EXTERNAL_APP_DATA,
+                            onClick = { destinationMode = CloneDestinationMode.EXTERNAL_APP_DATA },
+                            enabled = externalAppDataAvailable,
+                            leadingIcon = {
+                                Icon(Icons.Default.SdStorage, contentDescription = null, modifier = Modifier.size(16.dp))
+                            },
+                            label = { Text(strings.cloneExternalAppDataOption) },
+                            modifier = Modifier.testTag("clone_dest_android_data")
+                        )
+                        FilterChip(
+                            selected = destinationMode == CloneDestinationMode.EXTERNAL_SAF,
+                            onClick = { destinationMode = CloneDestinationMode.EXTERNAL_SAF },
+                            leadingIcon = {
+                                Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                            },
+                            label = { Text(strings.cloneExternalSafOption) },
+                            modifier = Modifier.testTag("clone_dest_saf")
+                        )
+                    }
+
+                    Text(
+                        text = when (destinationMode) {
+                            CloneDestinationMode.INTERNAL -> strings.cloneInternalDesc
+                            CloneDestinationMode.EXTERNAL_APP_DATA -> strings.cloneExternalAppDataDesc
+                            CloneDestinationMode.EXTERNAL_SAF -> strings.cloneExternalSafDesc
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    if (destinationMode != CloneDestinationMode.EXTERNAL_SAF) {
+                        OutlinedTextField(
+                            value = customSubdir,
+                            onValueChange = { customSubdir = it },
+                            label = { Text(strings.cloneParentSubfolderLabel) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().testTag("clone_custom_subdir_input")
+                        )
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf("workspaces", "projects", "repos", "workspaces/git").forEach { preset ->
+                                FilterChip(
+                                    selected = customSubdir == preset,
+                                    onClick = { customSubdir = preset },
+                                    label = { Text(preset) }
+                                )
+                            }
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = { safFolderPickerLauncher.launch(null) },
+                            modifier = Modifier.fillMaxWidth().testTag("clone_pick_saf_folder_btn")
+                        ) {
+                            Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                if (selectedSafUri == null) strings.clonePickSafFolderBtn
+                                else strings.cloneChangeSafFolderBtn
+                            )
+                        }
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = if (selectedSafUri == null) {
+                                    strings.cloneNoSafFolderSelected
+                                } else {
+                                    "${strings.cloneSelectedSafFolderPrefix}: $selectedSafFolderName"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = JetBrainsMono,
+                                color = if (selectedSafUri == null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.clickable { createSafSubfolder = !createSafSubfolder }
+                        ) {
+                            Checkbox(checked = createSafSubfolder, onCheckedChange = { createSafSubfolder = it })
+                            Text(strings.cloneCreateSubfolderInSaf, style = MaterialTheme.typography.bodySmall)
+                        }
+                        Text(strings.cloneOpenAfterModeLabel, style = MaterialTheme.typography.labelMedium)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(
+                                selected = openSafAfterClone,
+                                onClick = { openSafAfterClone = true },
+                                label = { Text(strings.cloneOpenSafDirectly) }
+                            )
+                            FilterChip(
+                                selected = !openSafAfterClone,
+                                onClick = { openSafAfterClone = false },
+                                label = { Text(strings.cloneOpenInternalGitCopy) }
+                            )
+                        }
+                    }
+
+                    val repoSegment = folderName.ifBlank { "<repo>" }
+                    val destPreview = if (destinationMode == CloneDestinationMode.EXTERNAL_SAF) {
+                        val base = selectedSafFolderName.ifBlank { "<pick folder>" }
+                        if (createSafSubfolder) "SAF://$base/$repoSegment" else "SAF://$base"
+                    } else {
+                        "${getRootPathPreview(destinationMode, customSubdir)}/$repoSegment"
+                    }
+                    Text(
+                        text = "${strings.cloneDestinationPreviewLabel}: $destPreview",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = JetBrainsMono,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -450,6 +649,9 @@ fun CloneRepositoryScreen(
                 }
             }
 
+            val canClone = repoUrl.isNotBlank() &&
+                (destinationMode != CloneDestinationMode.EXTERNAL_SAF || selectedSafUri != null)
+
             if (uiState.isCloning) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 Text(uiState.cloneProgressText.ifBlank { "Cloning..." }, style = MaterialTheme.typography.labelSmall)
@@ -458,13 +660,24 @@ fun CloneRepositoryScreen(
                 }
             } else {
                 Button(
-                    onClick = { onClone(repoUrl, folderName, selectedAccountId) },
-                    enabled = repoUrl.isNotBlank(),
+                    onClick = {
+                        onClone(
+                            repoUrl,
+                            folderName,
+                            selectedAccountId,
+                            destinationMode,
+                            customSubdir,
+                            selectedSafUri?.toString(),
+                            createSafSubfolder,
+                            openSafAfterClone
+                        )
+                    },
+                    enabled = canClone,
                     modifier = Modifier.fillMaxWidth().testTag("execute_clone_btn")
                 ) {
                     Icon(Icons.Default.CloudDownload, contentDescription = null)
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Clone Repository")
+                    Text(strings.cloneTitle)
                 }
             }
 

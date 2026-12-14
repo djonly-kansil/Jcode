@@ -22,6 +22,9 @@ enum class CodeLanguage(
     SQL("sql", "SQL", "SQL", setOf("sql")),
     YAML("yaml", "YAML", "YML", setOf("yml", "yaml")),
     BASH("bash", "Bash", "SH", setOf("sh", "bash", "zsh")),
+    RUST("rust", "Rust", "RS", setOf("rs")),
+    GO("go", "Go", "GO", setOf("go")),
+    RUBY("ruby", "Ruby", "RB", setOf("rb", "rake", "gemspec")),
     PLAINTEXT("plaintext", "Plain Text", "TXT", setOf("txt", "log", "gitignore", "env", "properties"));
 
     companion object {
