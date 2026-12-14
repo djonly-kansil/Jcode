@@ -1,7 +1,9 @@
 package com.example.feature.workspace
 
+import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -10,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -17,7 +20,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckBox
@@ -28,20 +33,21 @@ import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
-import androidx.compose.material.icons.filled.DriveFileMove
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.NoteAdd
+import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.SdStorage
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -62,7 +68,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -73,6 +81,10 @@ import com.example.core.model.GitFileChangeKind
 import com.example.core.model.GitStatusSnapshot
 import com.example.core.model.ProjectWorkspace
 import com.example.core.model.WorkspaceStorageMode
+import com.example.feature.accounts.LocalWorkspaceProjectCard
+import com.example.feature.accounts.PermanentDeleteProjectDialog
+import com.example.feature.accounts.RelocateProjectDialog
+import com.example.feature.accounts.RenameProjectDialog
 import com.example.storage.InternalWorkspaceManager
 import com.example.ui.theme.LocalJCodeColors
 import java.io.File
@@ -82,11 +94,18 @@ fun ProjectExplorerDrawerContent(
     uiState: IdeWorkspaceUiState,
     gitStatus: GitStatusSnapshot,
     recentFiles: List<String>,
+    externalAppDataAvailable: Boolean,
+    getProjectDisplayPath: (ProjectWorkspace) -> String,
+    onSetSidebarSystemMode: (WorkspaceStorageMode) -> Unit,
     onSelectProject: (ProjectWorkspace) -> Unit,
-    onCreateProject: (String, InternalWorkspaceManager.ProjectTemplate) -> Unit,
+    onCreateProject: (String, InternalWorkspaceManager.ProjectTemplate, WorkspaceStorageMode) -> Unit,
+    onRenameProject: (ProjectWorkspace, String) -> Unit,
+    onRelocateProject: (ProjectWorkspace, WorkspaceStorageMode, Uri?, Boolean) -> Unit,
+    onRemoveProjectFromList: (ProjectWorkspace) -> Unit,
+    onDeleteProjectPermanently: (ProjectWorkspace) -> Unit,
+    onCopyProjectPath: (String) -> Unit,
     onOpenSafFolderPicker: () -> Unit,
     onOpenWorkspacePicker: () -> Unit,
-    onImportSafToInternal: () -> Unit,
     onToggleFolder: (FileNode) -> Unit,
     onOpenFile: (FileNode) -> Unit,
     onOpenRecentPath: (String) -> Unit,
@@ -103,8 +122,12 @@ fun ProjectExplorerDrawerContent(
     modifier: Modifier = Modifier
 ) {
     val strings = LocalAppStrings.current
+    val clipboard = LocalClipboardManager.current
     var showProjectSwitcher by remember { mutableStateOf(false) }
     var showNewProjectDialog by remember { mutableStateOf(false) }
+    var renameProjectTarget by remember { mutableStateOf<ProjectWorkspace?>(null) }
+    var relocateProjectTarget by remember { mutableStateOf<ProjectWorkspace?>(null) }
+    var deleteProjectTarget by remember { mutableStateOf<ProjectWorkspace?>(null) }
     var createFileTargetDir by remember { mutableStateOf<String?>(null) }
     var createFolderTargetDir by remember { mutableStateOf<String?>(null) }
     var renameTarget by remember { mutableStateOf<FileNode?>(null) }
@@ -200,84 +223,138 @@ fun ProjectExplorerDrawerContent(
             }
 
             if (showProjectSwitcher) {
+                val filteredProjects = remember(uiState.projects, uiState.sidebarSystemMode) {
+                    uiState.projects.filter { it.storageMode == uiState.sidebarSystemMode }
+                }
                 Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                        uiState.projects.forEach { proj ->
-                            val isCurrent = proj.id == activeProject?.id
-                            Row(
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "${strings.projectManageTitle} (${filteredProjects.size})",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = strings.systemFilterLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        // 3-Mode System Filter (does NOT mutate open workspace)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            FilterChip(
+                                selected = uiState.sidebarSystemMode == WorkspaceStorageMode.INTERNAL,
+                                onClick = { onSetSidebarSystemMode(WorkspaceStorageMode.INTERNAL) },
+                                leadingIcon = {
+                                    Icon(Icons.Default.PhoneAndroid, contentDescription = null, modifier = Modifier.size(15.dp))
+                                },
+                                label = { Text(strings.systemInternalTab, maxLines = 1) },
+                                modifier = Modifier.testTag("sidebar_system_internal")
+                            )
+                            FilterChip(
+                                selected = uiState.sidebarSystemMode == WorkspaceStorageMode.EXTERNAL_APP_DATA,
+                                onClick = { onSetSidebarSystemMode(WorkspaceStorageMode.EXTERNAL_APP_DATA) },
+                                enabled = externalAppDataAvailable,
+                                leadingIcon = {
+                                    Icon(Icons.Default.SdStorage, contentDescription = null, modifier = Modifier.size(15.dp))
+                                },
+                                label = { Text(strings.systemExternalTab, maxLines = 1) },
+                                modifier = Modifier.testTag("sidebar_system_external")
+                            )
+                            FilterChip(
+                                selected = uiState.sidebarSystemMode == WorkspaceStorageMode.EXTERNAL_SAF,
+                                onClick = { onSetSidebarSystemMode(WorkspaceStorageMode.EXTERNAL_SAF) },
+                                leadingIcon = {
+                                    Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(15.dp))
+                                },
+                                label = { Text(strings.systemCustomTab, maxLines = 1) },
+                                modifier = Modifier.testTag("sidebar_system_custom")
+                            )
+                        }
+
+                        if (filteredProjects.isEmpty()) {
+                            Text(
+                                text = strings.noProjectsInSystemMode,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(vertical = 6.dp)
+                            )
+                        } else {
+                            Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(
-                                        if (isCurrent) MaterialTheme.colorScheme.primaryContainer
-                                        else MaterialTheme.colorScheme.surface.copy(alpha = 0f)
-                                    )
-                                    .clickable {
-                                        showProjectSwitcher = false
-                                        onSelectProject(proj)
-                                    }
-                                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                                    .heightIn(max = 240.dp)
+                                    .verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.Folder,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp),
-                                    tint = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(proj.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                                    val storageTag = when (proj.storageMode) {
-                                        WorkspaceStorageMode.EXTERNAL_SAF -> strings.workspaceSafLabel
-                                        WorkspaceStorageMode.EXTERNAL_APP_DATA -> strings.workspaceAndroidDataLabel
-                                        WorkspaceStorageMode.INTERNAL -> strings.workspaceInternalLabel
-                                    }
-                                    Text(storageTag, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                filteredProjects.forEach { proj ->
+                                    val isCurrent = proj.id == activeProject?.id
+                                    val exactPath = getProjectDisplayPath(proj)
+                                    LocalWorkspaceProjectCard(
+                                        proj = proj,
+                                        isCurrent = isCurrent,
+                                        displayPath = exactPath,
+                                        onSwitch = {
+                                            showProjectSwitcher = false
+                                            onSelectProject(proj)
+                                        },
+                                        onCopyPath = {
+                                            clipboard.setText(AnnotatedString(exactPath))
+                                            onCopyProjectPath("${strings.projectPathCopiedMsg}: $exactPath")
+                                        },
+                                        onRequestRename = { renameProjectTarget = proj },
+                                        onRequestRelocate = { relocateProjectTarget = proj },
+                                        onRemoveFromList = { onRemoveProjectFromList(proj) },
+                                        onRequestDeletePermanently = { deleteProjectTarget = proj }
+                                    )
                                 }
                             }
                         }
-                        Spacer(modifier = Modifier.height(6.dp))
-                        OutlinedButton(
-                            onClick = {
-                                showProjectSwitcher = false
-                                onOpenWorkspacePicker()
-                            },
-                            modifier = Modifier.fillMaxWidth().testTag("drawer_choose_workspace_btn")
-                        ) {
-                            Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(strings.switchWorkspace, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                        Spacer(modifier = Modifier.height(6.dp))
+
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                onClick = { showNewProjectDialog = true },
-                                modifier = Modifier.weight(1f).testTag("new_project_btn")
-                            ) {
-                                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(strings.newProject, maxLines = 1)
+                            if (uiState.sidebarSystemMode == WorkspaceStorageMode.EXTERNAL_SAF) {
+                                OutlinedButton(
+                                    onClick = onOpenSafFolderPicker,
+                                    modifier = Modifier.weight(1f).testTag("open_saf_folder_btn")
+                                ) {
+                                    Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(strings.addCustomFolderBtn, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { showNewProjectDialog = true },
+                                    modifier = Modifier.weight(1f).testTag("new_project_btn")
+                                ) {
+                                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(strings.newProject, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
                             }
-                            OutlinedButton(
-                                onClick = onOpenSafFolderPicker,
-                                modifier = Modifier.weight(1f).testTag("open_saf_folder_btn")
+                            IconButton(
+                                onClick = {
+                                    showProjectSwitcher = false
+                                    onOpenWorkspacePicker()
+                                },
+                                modifier = Modifier.minimumInteractiveComponentSize().testTag("drawer_choose_workspace_btn")
                             ) {
-                                Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(strings.safFolder, maxLines = 1)
-                            }
-                        }
-                        if (activeProject?.isExternalSaf == true) {
-                            Spacer(modifier = Modifier.height(6.dp))
-                            OutlinedButton(
-                                onClick = onImportSafToInternal,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text(strings.importSafToInternal)
+                                Icon(Icons.Default.Folder, contentDescription = strings.switchWorkspace)
                             }
                         }
                     }
@@ -464,11 +541,51 @@ fun ProjectExplorerDrawerContent(
     }
 
     if (showNewProjectDialog) {
+        val targetCreateMode = if (uiState.sidebarSystemMode == WorkspaceStorageMode.EXTERNAL_SAF) {
+            WorkspaceStorageMode.INTERNAL
+        } else {
+            uiState.sidebarSystemMode
+        }
         NewProjectDialog(
             onDismiss = { showNewProjectDialog = false },
             onCreate = { name, template ->
                 showNewProjectDialog = false
-                onCreateProject(name, template)
+                onCreateProject(name, template, targetCreateMode)
+            }
+        )
+    }
+
+    renameProjectTarget?.let { target ->
+        RenameProjectDialog(
+            project = target,
+            onDismiss = { renameProjectTarget = null },
+            onConfirm = { newName ->
+                renameProjectTarget = null
+                onRenameProject(target, newName)
+            }
+        )
+    }
+
+    relocateProjectTarget?.let { target ->
+        RelocateProjectDialog(
+            project = target,
+            externalAppDataAvailable = externalAppDataAvailable,
+            onDismiss = { relocateProjectTarget = null },
+            onConfirm = { mode, safUri, createSub ->
+                relocateProjectTarget = null
+                onRelocateProject(target, mode, safUri, createSub)
+            }
+        )
+    }
+
+    deleteProjectTarget?.let { target ->
+        PermanentDeleteProjectDialog(
+            project = target,
+            exactLocation = getProjectDisplayPath(target),
+            onDismiss = { deleteProjectTarget = null },
+            onConfirm = {
+                deleteProjectTarget = null
+                onDeleteProjectPermanently(target)
             }
         )
     }

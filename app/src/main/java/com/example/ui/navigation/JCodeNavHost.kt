@@ -10,7 +10,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
@@ -90,6 +92,8 @@ fun JCodeRootApp(container: AppContainer) {
     val navController = rememberNavController()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    val currentStrings = stringsFor(settings.appLanguage)
     var showWorkspacePicker by remember { mutableStateOf(false) }
 
     val safFolderLauncher = rememberLauncherForActivityResult(
@@ -102,6 +106,7 @@ fun JCodeRootApp(container: AppContainer) {
                     Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                 )
             }
+            workspaceVm.setSidebarSystemMode(WorkspaceStorageMode.EXTERNAL_SAF)
             workspaceVm.attachSafWorkspace(treeUri)
             navController.popBackStack(WorkspaceRoute, inclusive = false)
         }
@@ -120,7 +125,7 @@ fun JCodeRootApp(container: AppContainer) {
         themeMode = settings.themeMode,
         useDynamicColor = settings.useDynamicColors
     ) {
-        CompositionLocalProvider(LocalAppStrings provides stringsFor(settings.appLanguage)) {
+        CompositionLocalProvider(LocalAppStrings provides currentStrings) {
             NavHost(
                 navController = navController,
                 startDestination = WorkspaceRoute
@@ -134,10 +139,19 @@ fun JCodeRootApp(container: AppContainer) {
                         lspConfigs = lspConfigs,
                         activeDiagnostics = activeDiagnostics,
                         linuxState = linuxState,
+                        externalAppDataAvailable = workspaceVm.isExternalAppDataAvailable(),
+                        getProjectDisplayPath = { proj -> container.workspaceBridge.getDisplayPath(proj) },
+                        termuxHomeDirPath = container.termuxHomeDir.absolutePath,
+                        termuxPrefixDirPath = container.pkgManager.getPrefixPath(),
+                        onSetSidebarSystemMode = workspaceVm::setSidebarSystemMode,
                         onSelectProject = workspaceVm::switchProject,
                         onCreateProject = workspaceVm::createProject,
+                        onRenameProject = workspaceVm::renameProject,
+                        onRelocateProject = workspaceVm::relocateProject,
+                        onRemoveProjectFromList = workspaceVm::removeProjectFromList,
+                        onDeleteProjectPermanently = workspaceVm::deleteProjectPermanently,
+                        onPostStatus = workspaceVm::postStatus,
                         onOpenSafFolderPicker = { safFolderLauncher.launch(null) },
-                        onImportSafToInternal = workspaceVm::importActiveSafToInternal,
                         onToggleFolder = workspaceVm::toggleFolder,
                         onOpenFile = workspaceVm::openFileNode,
                         onOpenRecentPath = workspaceVm::openFileByPath,
@@ -159,7 +173,38 @@ fun JCodeRootApp(container: AppContainer) {
                         onToggleFindBar = workspaceVm::toggleFindBar,
                         onUpdateFindParams = workspaceVm::updateFindParams,
                         onToggleBottomPanel = workspaceVm::toggleBottomPanel,
+                        onUpdateBottomPanelHeight = workspaceVm::updateBottomPanelHeight,
                         onRunTerminalCommand = workspaceVm::executeTerminalCommand,
+                        onToggleTerminalLineSelection = workspaceVm::toggleTerminalLineSelection,
+                        onSelectAllTerminalLines = workspaceVm::selectAllTerminalLines,
+                        onClearTerminalLineSelection = workspaceVm::clearTerminalLineSelection,
+                        onCopyTerminalAll = {
+                            clipboard.setText(AnnotatedString(workspaceVm.getAllTerminalText()))
+                            workspaceVm.postStatus(currentStrings.copiedAllMsg)
+                        },
+                        onCopyTerminalSelected = {
+                            val count = workspaceState.selectedTerminalLineIds.size
+                            clipboard.setText(AnnotatedString(workspaceVm.getSelectedTerminalText()))
+                            workspaceVm.clearTerminalLineSelection()
+                            workspaceVm.postStatus(String.format(currentStrings.copiedSelectedFormat, count))
+                        },
+                        onOpenSystemTerminal = workspaceVm::openSystemTerminal,
+                        onCloseSystemTerminal = workspaceVm::closeSystemTerminal,
+                        onToggleSystemTerminalWindowMode = workspaceVm::toggleSystemTerminalWindowMode,
+                        onRunSystemTerminalCommand = workspaceVm::executeSystemTerminalCommand,
+                        onToggleSystemTerminalLineSelection = workspaceVm::toggleSystemTerminalLineSelection,
+                        onSelectAllSystemTerminalLines = workspaceVm::selectAllSystemTerminalLines,
+                        onClearSystemTerminalLineSelection = workspaceVm::clearSystemTerminalLineSelection,
+                        onCopySystemTerminalAll = {
+                            clipboard.setText(AnnotatedString(workspaceVm.getAllSystemTerminalText()))
+                            workspaceVm.postStatus(currentStrings.copiedAllMsg)
+                        },
+                        onCopySystemTerminalSelected = {
+                            val count = workspaceState.selectedSystemTerminalLineIds.size
+                            clipboard.setText(AnnotatedString(workspaceVm.getSelectedSystemTerminalText()))
+                            workspaceVm.clearSystemTerminalLineSelection()
+                            workspaceVm.postStatus(String.format(currentStrings.copiedSelectedFormat, count))
+                        },
                         onClearPreviewConsole = workspaceVm::clearPreviewConsole,
                         onClearBanners = workspaceVm::clearBanners,
                         onNavigateSourceControl = {
@@ -408,21 +453,9 @@ fun JCodeRootApp(container: AppContainer) {
                 RepositoryManagerScreen(
                     uiState = accountsUiState,
                     accounts = accounts,
-                    localProjects = workspaceState.projects,
-                    activeProject = workspaceState.activeProject,
                     activeRemoteUrl = gitStatus.remoteUrl,
                     activeBranch = gitStatus.currentBranch,
-                    externalAppDataAvailable = workspaceVm.isExternalAppDataAvailable(),
-                    getProjectDisplayPath = { proj -> container.workspaceBridge.getDisplayPath(proj) },
                     onBack = { navController.popBackStack() },
-                    onSwitchLocalProject = { proj ->
-                        workspaceVm.switchProject(proj)
-                        navController.popBackStack(WorkspaceRoute, inclusive = false)
-                    },
-                    onRenameProject = workspaceVm::renameProject,
-                    onRelocateProject = workspaceVm::relocateProject,
-                    onRemoveProjectFromList = workspaceVm::removeProjectFromList,
-                    onDeleteProjectPermanently = workspaceVm::deleteProjectPermanently,
                     onSelectAccount = { acc -> accountsVm.selectAccount(acc.id) },
                     onLoadRepos = accountsVm::loadRepositoriesForAccount,
                     onCreateRemoteRepo = accountsVm::createRemoteRepository,
@@ -455,7 +488,7 @@ fun JCodeRootApp(container: AppContainer) {
                     accounts = accounts,
                     uiState = accountsUiState,
                     onBack = { navController.popBackStack() },
-                    onClone = { url, folder, accId, destMode, customSubdir, safUri, createSubfolder, openSaf ->
+                    onClone = { url, folder, accId, destMode, customSubdir, safUri, createSubfolder ->
                         accountsVm.cloneRepository(
                             remoteUrl = url,
                             folderName = folder,
@@ -464,8 +497,9 @@ fun JCodeRootApp(container: AppContainer) {
                             customSubdir = customSubdir,
                             safTreeUriString = safUri,
                             createSafSubfolder = createSubfolder,
-                            openSafAfterClone = openSaf
+                            openSafAfterClone = true
                         ) { workspace ->
+                            workspaceVm.setSidebarSystemMode(workspace.storageMode)
                             workspaceVm.refreshProjects()
                             workspaceVm.switchProject(workspace, openDefaultFile = true)
                             navController.popBackStack(WorkspaceRoute, inclusive = false)

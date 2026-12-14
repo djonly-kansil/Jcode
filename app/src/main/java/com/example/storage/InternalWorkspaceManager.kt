@@ -14,14 +14,22 @@ class InternalWorkspaceManager(
 ) {
     fun isExternalAppDataAvailable(): Boolean = externalAppFilesDir != null
 
+    private fun sanitizeSubdir(subdir: String): String {
+        val cleaned = subdir.trim()
+            .replace("..", "")
+            .trim('/')
+        return if (cleaned.isBlank() || cleaned == "." || cleaned.startsWith("jcode_")) {
+            "workspaces"
+        } else {
+            cleaned
+        }
+    }
+
     fun getWorkspacesRoot(
         subdir: String = "workspaces",
         mode: WorkspaceStorageMode = WorkspaceStorageMode.INTERNAL
     ): File {
-        val cleanSubdir = subdir.trim().ifBlank { "workspaces" }
-            .replace("..", "")
-            .trim('/')
-            .ifBlank { "workspaces" }
+        val cleanSubdir = sanitizeSubdir(subdir)
         val baseDir = if (mode == WorkspaceStorageMode.EXTERNAL_APP_DATA && externalAppFilesDir != null) {
             externalAppFilesDir
         } else {
@@ -36,7 +44,7 @@ class InternalWorkspaceManager(
         subdir: String = "workspaces",
         mode: WorkspaceStorageMode = WorkspaceStorageMode.INTERNAL
     ): String {
-        val cleanSubdir = subdir.trim().ifBlank { "workspaces" }.replace("..", "").trim('/').ifBlank { "workspaces" }
+        val cleanSubdir = sanitizeSubdir(subdir)
         return if (mode == WorkspaceStorageMode.EXTERNAL_APP_DATA) {
             externalAppFilesDir?.let { File(it, cleanSubdir).absolutePath }
                 ?: "Android/data/<package>/files/$cleanSubdir (unavailable)"
@@ -117,7 +125,7 @@ class InternalWorkspaceManager(
                 } else {
                     val root = getWorkspacesRoot(subdir, scanMode)
                     root.listFiles()
-                        ?.filter { it.isDirectory }
+                        ?.filter { it.isDirectory && !it.name.startsWith(".") && !it.name.startsWith("jcode_") }
                         ?.sortedByDescending { it.lastModified() }
                         ?.map { dir ->
                             ProjectWorkspace(

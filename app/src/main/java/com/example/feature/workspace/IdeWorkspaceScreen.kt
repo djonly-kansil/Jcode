@@ -1,8 +1,10 @@
 package com.example.feature.workspace
 
+import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -33,12 +35,16 @@ import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Terminal
@@ -70,14 +76,21 @@ import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -106,6 +119,7 @@ import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.LocalJCodeColors
 import kotlinx.coroutines.launch
+import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -117,10 +131,19 @@ fun IdeWorkspaceScreen(
     lspConfigs: List<LspServerConfig>,
     activeDiagnostics: List<LspDiagnostic>,
     linuxState: LinuxModuleState,
+    externalAppDataAvailable: Boolean,
+    getProjectDisplayPath: (ProjectWorkspace) -> String,
+    termuxHomeDirPath: String,
+    termuxPrefixDirPath: String,
+    onSetSidebarSystemMode: (WorkspaceStorageMode) -> Unit,
     onSelectProject: (ProjectWorkspace) -> Unit,
-    onCreateProject: (String, InternalWorkspaceManager.ProjectTemplate) -> Unit,
+    onCreateProject: (String, InternalWorkspaceManager.ProjectTemplate, WorkspaceStorageMode) -> Unit,
+    onRenameProject: (ProjectWorkspace, String) -> Unit,
+    onRelocateProject: (ProjectWorkspace, WorkspaceStorageMode, Uri?, Boolean) -> Unit,
+    onRemoveProjectFromList: (ProjectWorkspace) -> Unit,
+    onDeleteProjectPermanently: (ProjectWorkspace) -> Unit,
+    onPostStatus: (String) -> Unit,
     onOpenSafFolderPicker: () -> Unit,
-    onImportSafToInternal: () -> Unit,
     onToggleFolder: (FileNode) -> Unit,
     onOpenFile: (FileNode) -> Unit,
     onOpenRecentPath: (String) -> Unit,
@@ -142,7 +165,22 @@ fun IdeWorkspaceScreen(
     onToggleFindBar: () -> Unit,
     onUpdateFindParams: (String, String, Boolean) -> Unit,
     onToggleBottomPanel: (BottomPanelTab?) -> Unit,
+    onUpdateBottomPanelHeight: (Float) -> Unit,
     onRunTerminalCommand: (String) -> Unit,
+    onToggleTerminalLineSelection: (String) -> Unit,
+    onSelectAllTerminalLines: () -> Unit,
+    onClearTerminalLineSelection: () -> Unit,
+    onCopyTerminalAll: () -> Unit,
+    onCopyTerminalSelected: () -> Unit,
+    onOpenSystemTerminal: () -> Unit,
+    onCloseSystemTerminal: () -> Unit,
+    onToggleSystemTerminalWindowMode: () -> Unit,
+    onRunSystemTerminalCommand: (String) -> Unit,
+    onToggleSystemTerminalLineSelection: (String) -> Unit,
+    onSelectAllSystemTerminalLines: () -> Unit,
+    onClearSystemTerminalLineSelection: () -> Unit,
+    onCopySystemTerminalAll: () -> Unit,
+    onCopySystemTerminalSelected: () -> Unit,
     onClearPreviewConsole: () -> Unit,
     onClearBanners: () -> Unit,
     onNavigateSourceControl: () -> Unit,
@@ -173,20 +211,27 @@ fun IdeWorkspaceScreen(
             uiState = uiState,
             gitStatus = gitStatus,
             recentFiles = recentFiles,
+            externalAppDataAvailable = externalAppDataAvailable,
+            getProjectDisplayPath = getProjectDisplayPath,
+            onSetSidebarSystemMode = onSetSidebarSystemMode,
             onSelectProject = { proj ->
                 onSelectProject(proj)
                 scope.launch { drawerState.close() }
             },
-            onCreateProject = { name, tpl ->
-                onCreateProject(name, tpl)
+            onCreateProject = { name, tpl, mode ->
+                onCreateProject(name, tpl, mode)
                 scope.launch { drawerState.close() }
             },
+            onRenameProject = onRenameProject,
+            onRelocateProject = onRelocateProject,
+            onRemoveProjectFromList = onRemoveProjectFromList,
+            onDeleteProjectPermanently = onDeleteProjectPermanently,
+            onCopyProjectPath = onPostStatus,
             onOpenSafFolderPicker = onOpenSafFolderPicker,
             onOpenWorkspacePicker = {
                 scope.launch { drawerState.close() }
                 onOpenWorkspacePicker()
             },
-            onImportSafToInternal = onImportSafToInternal,
             onToggleFolder = onToggleFolder,
             onOpenFile = { node ->
                 onOpenFile(node)
@@ -209,8 +254,10 @@ fun IdeWorkspaceScreen(
         )
     }
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val isExpandedScreen = maxWidth >= 840.dp
+    Box(modifier = Modifier.fillMaxSize()) {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val isExpandedScreen = maxWidth >= 840.dp
+            val maxBottomPanelDp = (maxHeight.value * 0.78f).coerceAtLeast(220f)
 
         val mainContent: @Composable () -> Unit = {
             Scaffold(
@@ -288,13 +335,13 @@ fun IdeWorkspaceScreen(
                                 }
                             }
                             IconButton(
-                                onClick = { onToggleBottomPanel(null) },
+                                onClick = onOpenSystemTerminal,
                                 modifier = Modifier.testTag("toggle_terminal_btn")
                             ) {
                                 Icon(
                                     Icons.Default.Terminal,
-                                    contentDescription = strings.toggleBottomPanel,
-                                    tint = if (uiState.isBottomPanelOpen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                    contentDescription = strings.openTermuxTerminal,
+                                    tint = if (uiState.isSystemTerminalOpen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                             Box {
@@ -441,7 +488,7 @@ fun IdeWorkspaceScreen(
                         }
                     }
 
-                    // Quick Symbol Toolbar + Cursor Status Bar
+                    // Quick Symbol Toolbar (only when editor tab open) + Persistent Cursor / Terminal Status Bar
                     if (uiState.activeTab != null) {
                         QuickSymbolBar(
                             onInsertSymbol = { cmController.insertSymbol(it) },
@@ -449,24 +496,32 @@ fun IdeWorkspaceScreen(
                             onRedo = { cmController.redo() },
                             onToggleFind = onToggleFindBar
                         )
-                        EditorStatusBar(
-                            tab = uiState.activeTab!!,
-                            bottomPanelOpen = uiState.isBottomPanelOpen,
-                            onToggleBottom = { onToggleBottomPanel(BottomPanelTab.TERMINAL) }
-                        )
                     }
+                    EditorStatusBar(
+                        tab = uiState.activeTab,
+                        activeProject = uiState.activeProject,
+                        bottomPanelOpen = uiState.isBottomPanelOpen,
+                        onToggleBottom = { onToggleBottomPanel(BottomPanelTab.TERMINAL) }
+                    )
 
-                    // Collapsible Bottom Panel (Terminal / Preview Console / Problems)
+                    // Collapsible & Draggable Bottom Panel (Project Terminal / Preview Console / Problems)
                     AnimatedVisibility(visible = uiState.isBottomPanelOpen) {
                         CollapsibleBottomPanel(
                             uiState = uiState,
+                            maxPanelHeightDp = maxBottomPanelDp,
                             terminalFontSizeSp = settings.terminalFontSizeSp,
                             lspConfigs = lspConfigs,
                             activeDiagnostics = activeDiagnostics,
                             linuxState = linuxState,
                             onSelectTab = { onToggleBottomPanel(it) },
                             onClose = { onToggleBottomPanel(null) },
+                            onUpdateHeight = onUpdateBottomPanelHeight,
                             onRunCommand = onRunTerminalCommand,
+                            onToggleTerminalLineSelection = onToggleTerminalLineSelection,
+                            onSelectAllTerminalLines = onSelectAllTerminalLines,
+                            onClearTerminalLineSelection = onClearTerminalLineSelection,
+                            onCopyTerminalAll = onCopyTerminalAll,
+                            onCopyTerminalSelected = onCopyTerminalSelected,
                             onClearConsole = onClearPreviewConsole,
                             onOpenLspManager = onNavigateLspManager,
                             onOpenTerminalLevels = onNavigateLinuxModule
@@ -476,19 +531,47 @@ fun IdeWorkspaceScreen(
             }
         }
 
-        if (isExpandedScreen) {
-            PermanentNavigationDrawer(drawerContent = drawerBody) {
-                mainContent()
-            }
-        } else {
-            ModalNavigationDrawer(
-                drawerState = drawerState,
-                gesturesEnabled = drawerState.isOpen,
-                drawerContent = drawerBody
-            ) {
-                mainContent()
+            if (isExpandedScreen) {
+                PermanentNavigationDrawer(drawerContent = drawerBody) {
+                    mainContent()
+                }
+            } else {
+                ModalNavigationDrawer(
+                    drawerState = drawerState,
+                    gesturesEnabled = drawerState.isOpen,
+                    drawerContent = drawerBody
+                ) {
+                    mainContent()
+                }
             }
         }
+
+        // Top Bar Termux System Terminal Overlay (Fullscreen / Half-Screen, $HOME & shared $PREFIX)
+        SystemTermuxTerminalOverlay(
+            visible = uiState.isSystemTerminalOpen,
+            windowMode = uiState.systemTerminalWindowMode,
+            lines = uiState.systemTerminalLines,
+            cwdPath = uiState.systemTerminalCwdPath,
+            homeDirPath = termuxHomeDirPath,
+            prefixDirPath = termuxPrefixDirPath,
+            activeLevel = linuxState.activeTerminalLevel,
+            isRunning = uiState.isSystemTerminalRunning,
+            selectedLineIds = uiState.selectedSystemTerminalLineIds,
+            commandHistory = uiState.systemTerminalCommandHistory,
+            terminalFontSizeSp = settings.terminalFontSizeSp,
+            onToggleWindowMode = onToggleSystemTerminalWindowMode,
+            onClose = onCloseSystemTerminal,
+            onRunCommand = onRunSystemTerminalCommand,
+            onToggleLineSelection = onToggleSystemTerminalLineSelection,
+            onSelectAllLines = onSelectAllSystemTerminalLines,
+            onClearLineSelection = onClearSystemTerminalLineSelection,
+            onCopyAll = onCopySystemTerminalAll,
+            onCopySelected = onCopySystemTerminalSelected,
+            onOpenTerminalLevels = {
+                onCloseSystemTerminal()
+                onNavigateLinuxModule()
+            }
+        )
     }
 
     tabPendingClose?.let { dirtyTab ->
@@ -526,12 +609,13 @@ fun IdeWorkspaceScreen(
 
 @Composable
 private fun EditorStatusBar(
-    tab: EditorTab,
+    tab: EditorTab?,
+    activeProject: ProjectWorkspace?,
     bottomPanelOpen: Boolean,
     onToggleBottom: () -> Unit
 ) {
     val strings = LocalAppStrings.current
-    val lang = CodeLanguage.fromFileName(tab.fileName)
+    val lang = tab?.let { CodeLanguage.fromFileName(it.fileName) }
     Surface(
         color = LocalJCodeColors.current.statusBarBackground,
         modifier = Modifier.fillMaxWidth()
@@ -544,25 +628,36 @@ private fun EditorStatusBar(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
-                text = "Ln ${tab.cursorLine}, Col ${tab.cursorColumn}" +
-                    if (tab.selectionLength > 0) " (${tab.selectionLength} sel)" else "",
+                text = if (tab != null) {
+                    "Ln ${tab.cursorLine}, Col ${tab.cursorColumn}" +
+                        if (tab.selectionLength > 0) " (${tab.selectionLength} sel)" else ""
+                } else {
+                    activeProject?.name ?: "JCode"
+                },
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
             )
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(
-                    text = lang.displayName,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary
-                )
+                if (lang != null) {
+                    Text(
+                        text = lang.displayName,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
                 Text(
                     text = if (bottomPanelOpen) strings.hidePanel else strings.terminalTab,
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontWeight = FontWeight.Medium,
+                    color = if (bottomPanelOpen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier
                         .clip(RoundedCornerShape(4.dp))
                         .clickable(onClick = onToggleBottom)
-                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                        .testTag("bottom_status_terminal_btn")
                 )
             }
         }
@@ -625,20 +720,31 @@ private fun EmptyEditorWelcomeState(
 @Composable
 private fun CollapsibleBottomPanel(
     uiState: IdeWorkspaceUiState,
+    maxPanelHeightDp: Float,
     terminalFontSizeSp: Int,
     lspConfigs: List<LspServerConfig>,
     activeDiagnostics: List<LspDiagnostic>,
     linuxState: LinuxModuleState,
     onSelectTab: (BottomPanelTab) -> Unit,
     onClose: () -> Unit,
+    onUpdateHeight: (Float) -> Unit,
     onRunCommand: (String) -> Unit,
+    onToggleTerminalLineSelection: (String) -> Unit,
+    onSelectAllTerminalLines: () -> Unit,
+    onClearTerminalLineSelection: () -> Unit,
+    onCopyTerminalAll: () -> Unit,
+    onCopyTerminalSelected: () -> Unit,
     onClearConsole: () -> Unit,
     onOpenLspManager: () -> Unit,
     onOpenTerminalLevels: () -> Unit
 ) {
     val strings = LocalAppStrings.current
+    val density = LocalDensity.current
     var commandText by remember { mutableStateOf("") }
+    var historyIndex by remember { mutableIntStateOf(-1) }
     val listState = rememberLazyListState()
+    val clampedHeightDp = uiState.bottomPanelHeightDp.coerceIn(150f, maxPanelHeightDp)
+    val latestHeightDp by rememberUpdatedState(clampedHeightDp)
 
     LaunchedEffect(uiState.terminalLines.size) {
         if (uiState.terminalLines.isNotEmpty()) {
@@ -651,10 +757,37 @@ private fun CollapsibleBottomPanel(
         tonalElevation = 4.dp,
         modifier = Modifier
             .fillMaxWidth()
-            .height(250.dp)
+            .height(clampedHeightDp.dp)
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
             HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+
+            // Draggable Resize Handle
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(20.dp)
+                    .pointerInput(maxPanelHeightDp) {
+                        detectVerticalDragGestures { change, dragAmount ->
+                            change.consume()
+                            val deltaDp = with(density) { dragAmount.toDp().value }
+                            val next = (latestHeightDp - deltaDp).coerceIn(150f, maxPanelHeightDp)
+                            onUpdateHeight(next)
+                        }
+                    }
+                    .semantics { contentDescription = strings.dragToResizeCd }
+                    .testTag("bottom_panel_drag_handle")
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(44.dp)
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f))
+                )
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
@@ -674,6 +807,14 @@ private fun CollapsibleBottomPanel(
                             onClick = { onSelectTab(tab) },
                             text = { Text(tabTitle, maxLines = 1) }
                         )
+                    }
+                }
+                if (uiState.activeBottomTab == BottomPanelTab.TERMINAL) {
+                    IconButton(
+                        onClick = onCopyTerminalAll,
+                        modifier = Modifier.minimumInteractiveComponentSize().testTag("bottom_terminal_copy_all_btn")
+                    ) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = strings.copyAllBtn)
                     }
                 }
                 IconButton(onClick = onClose, modifier = Modifier.minimumInteractiveComponentSize()) {
@@ -707,6 +848,21 @@ private fun CollapsibleBottomPanel(
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                             )
                         }
+                        val repoCwdName = uiState.terminalCwdPath.takeIf { it.isNotBlank() }?.let { File(it).name }
+                            ?: uiState.activeProject?.name
+                            ?: "repo"
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = "cwd: $repoCwdName",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = JetBrainsMono,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
                         val quickCmds = buildList {
                             add("pwd")
                             add("ls")
@@ -737,6 +893,47 @@ private fun CollapsibleBottomPanel(
                         }
                     }
 
+                    // Contextual Selection Bar when lines are tapped
+                    AnimatedVisibility(visible = uiState.selectedTerminalLineIds.isNotEmpty()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = String.format(strings.selectedCountFormat, uiState.selectedTerminalLineIds.size),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    TextButton(
+                                        onClick = onCopyTerminalSelected,
+                                        modifier = Modifier.testTag("bottom_terminal_copy_selected_btn")
+                                    ) {
+                                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(strings.copySelectedBtn, maxLines = 1)
+                                    }
+                                    TextButton(onClick = onSelectAllTerminalLines) {
+                                        Icon(Icons.Default.SelectAll, contentDescription = null, modifier = Modifier.size(15.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(strings.selectAllBtn, maxLines = 1)
+                                    }
+                                    TextButton(onClick = onClearTerminalLineSelection) {
+                                        Text(strings.clearSelectionBtn, maxLines = 1)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     LazyColumn(
                         state = listState,
                         modifier = Modifier
@@ -746,20 +943,32 @@ private fun CollapsibleBottomPanel(
                             .padding(horizontal = 10.dp, vertical = 6.dp)
                     ) {
                         items(uiState.terminalLines, key = { it.id }) { line ->
+                            val isSelected = line.id in uiState.selectedTerminalLineIds
                             val color = when (line.kind) {
                                 TerminalLineKind.COMMAND -> MaterialTheme.colorScheme.primary
                                 TerminalLineKind.STDERR -> LocalJCodeColors.current.deleted
                                 TerminalLineKind.INFO -> MaterialTheme.colorScheme.onSurfaceVariant
                                 TerminalLineKind.STDOUT -> MaterialTheme.colorScheme.onSurface
                             }
-                            Text(
-                                text = line.text,
-                                fontFamily = JetBrainsMono,
-                                fontSize = terminalFontSizeSp.sp,
-                                lineHeight = (terminalFontSizeSp + 5).sp,
-                                color = color,
-                                modifier = Modifier.padding(vertical = 1.dp)
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(
+                                        if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                                        else Color.Transparent
+                                    )
+                                    .clickable { onToggleTerminalLineSelection(line.id) }
+                                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = line.text,
+                                    fontFamily = JetBrainsMono,
+                                    fontSize = terminalFontSizeSp.sp,
+                                    lineHeight = (terminalFontSizeSp + 5).sp,
+                                    color = color
+                                )
+                            }
                         }
                     }
 
@@ -769,6 +978,38 @@ private fun CollapsibleBottomPanel(
                             .padding(horizontal = 8.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        IconButton(
+                            onClick = {
+                                val hist = uiState.terminalCommandHistory
+                                if (hist.isNotEmpty()) {
+                                    val nextIdx = if (historyIndex == -1) hist.lastIndex else (historyIndex - 1).coerceAtLeast(0)
+                                    historyIndex = nextIdx
+                                    commandText = hist[nextIdx]
+                                }
+                            },
+                            enabled = uiState.terminalCommandHistory.isNotEmpty(),
+                            modifier = Modifier.minimumInteractiveComponentSize()
+                        ) {
+                            Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Previous command")
+                        }
+                        IconButton(
+                            onClick = {
+                                val hist = uiState.terminalCommandHistory
+                                if (hist.isNotEmpty() && historyIndex != -1) {
+                                    if (historyIndex < hist.lastIndex) {
+                                        historyIndex += 1
+                                        commandText = hist[historyIndex]
+                                    } else {
+                                        historyIndex = -1
+                                        commandText = ""
+                                    }
+                                }
+                            },
+                            enabled = historyIndex != -1,
+                            modifier = Modifier.minimumInteractiveComponentSize()
+                        ) {
+                            Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Next command")
+                        }
                         OutlinedTextField(
                             value = commandText,
                             onValueChange = { commandText = it },
@@ -779,6 +1020,7 @@ private fun CollapsibleBottomPanel(
                                 if (commandText.isNotBlank()) {
                                     onRunCommand(commandText)
                                     commandText = ""
+                                    historyIndex = -1
                                 }
                             }),
                             modifier = Modifier.weight(1f).testTag("terminal_command_input")
@@ -789,6 +1031,7 @@ private fun CollapsibleBottomPanel(
                                 if (commandText.isNotBlank()) {
                                     onRunCommand(commandText)
                                     commandText = ""
+                                    historyIndex = -1
                                 }
                             },
                             modifier = Modifier.minimumInteractiveComponentSize().testTag("terminal_send_btn")

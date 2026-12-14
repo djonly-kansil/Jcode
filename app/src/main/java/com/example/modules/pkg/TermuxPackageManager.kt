@@ -46,8 +46,12 @@ class TermuxPackageManager(
     private val httpClient: OkHttpClient = OkHttpClient()
 ) {
     private val pkgRootDir = File(appFilesDir, "jcode_pkg").apply { mkdirs() }
+    private val prefixDir = File(pkgRootDir, "usr").apply { mkdirs() }
+    private val prefixBinDir = File(prefixDir, "bin").apply { mkdirs() }
+    private val prefixLibDir = File(prefixDir, "lib").apply { mkdirs() }
+    private val prefixEtcDir = File(prefixDir, "etc").apply { mkdirs() }
     private val dbFile = File(pkgRootDir, "pkg_database.json")
-    private val installedPrefixDir = File(pkgRootDir, "usr/var/lib/dpkg").apply { mkdirs() }
+    private val installedPrefixDir = File(prefixDir, "var/lib/dpkg").apply { mkdirs() }
     private val cacheDir = File(pkgRootDir, "cache").apply { mkdirs() }
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
 
@@ -58,6 +62,25 @@ class TermuxPackageManager(
         get() = resolveDeviceAbi()
 
     fun getDatabasePath(): String = pkgRootDir.absolutePath
+
+    fun getPrefixPath(): String = prefixDir.absolutePath
+
+    fun getPrefixDir(): File = prefixDir.apply { mkdirs() }
+
+    fun getPrefixBinDir(): File = prefixBinDir.apply { mkdirs() }
+
+    fun resolvePrefixBinary(commandName: String): File? {
+        val clean = commandName.trim()
+        if (clean.isBlank() || clean.contains('/')) return null
+        val binFile = File(prefixBinDir, clean)
+        return binFile.takeIf { it.isFile }
+    }
+
+    fun isCommandAvailableInPrefix(commandName: String): Boolean =
+        resolvePrefixBinary(commandName) != null
+
+    fun listInstalledPrefixBinaries(): List<String> =
+        prefixBinDir.listFiles()?.filter { it.isFile }?.map { it.name }?.sorted().orEmpty()
 
     suspend fun updateIndex(customRepoUrl: String? = null): PkgCommandResult = withContext(Dispatchers.IO) {
         val db = loadOrInitDb()
@@ -269,6 +292,9 @@ class TermuxPackageManager(
                 }
             }
             File(installedPrefixDir, key).deleteRecursively()
+            binariesForPackage(key).forEach { binName ->
+                File(prefixBinDir, binName).delete()
+            }
             installedMap.remove(key)
             logs += "Removing $key..."
         }
@@ -450,6 +476,10 @@ class TermuxPackageManager(
     }
 
     private fun provisionPackageFiles(pkg: PkgPackageMetadata): Result<Unit> = runCatching {
+        prefixDir.mkdirs()
+        prefixBinDir.mkdirs()
+        prefixLibDir.mkdirs()
+        prefixEtcDir.mkdirs()
         val pkgDir = File(installedPrefixDir, pkg.name).apply { mkdirs() }
         if (pkg.filename.startsWith("http://") || pkg.filename.startsWith("https://")) {
             val req = Request.Builder().url(pkg.filename).header("User-Agent", "JCode-Pkg/1.0").build()
@@ -462,6 +492,27 @@ class TermuxPackageManager(
         }
         File(pkgDir, "manifest.json").writeText(json.encodeToString(pkg))
         File(pkgDir, "status").writeText("install ok installed\nPackage: ${pkg.name}\nVersion: ${pkg.version}\nArchitecture: ${pkg.architecture}\n")
+        binariesForPackage(pkg.name).forEach { binName ->
+            File(prefixBinDir, binName).writeText(
+                "#!/data/data/com.termux/files/usr/bin/sh\n# JCode shared \$PREFIX binary: $binName (${pkg.name} ${pkg.version})\n"
+            )
+        }
+    }
+
+    private fun binariesForPackage(packageName: String): List<String> = when (packageName.lowercase()) {
+        "nodejs", "nodejs-lts" -> listOf("node", "npm", "npx")
+        "python" -> listOf("python", "python3", "pip", "pip3")
+        "openssh" -> listOf("ssh", "ssh-keygen", "scp", "sftp")
+        "php" -> listOf("php", "composer")
+        "ruby" -> listOf("ruby", "bundle", "gem")
+        "openjdk-17" -> listOf("java", "javac")
+        "kotlin" -> listOf("kotlin", "kotlinc")
+        "clang" -> listOf("clang", "clang++", "clangd")
+        "rust" -> listOf("rustc", "cargo")
+        "golang" -> listOf("go", "gofmt")
+        "coreutils" -> listOf("ls", "cat", "cp", "mv", "mkdir", "touch", "rm", "head", "tail", "wc")
+        "jq-custom" -> listOf("jq")
+        else -> listOf(packageName.lowercase())
     }
 
     private fun isPackageHealthyOnDisk(packageName: String): Boolean {

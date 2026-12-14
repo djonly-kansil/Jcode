@@ -119,7 +119,10 @@ class WorkspaceBridge(
      * Incrementally pulls changed/new/deleted files from the external SAF folder into the
      * internal bridge working directory while keeping `.git` untouched.
      */
-    suspend fun syncSafToBridge(project: ProjectWorkspace): Result<BridgeSyncStats> = withContext(Dispatchers.IO) {
+    suspend fun syncSafToBridge(
+        project: ProjectWorkspace,
+        forceCheck: Boolean = false
+    ): Result<BridgeSyncStats> = withContext(Dispatchers.IO) {
         if (!project.isExternalSaf) return@withContext Result.success(BridgeSyncStats())
         runCatching {
             val treeUri = Uri.parse(project.rootPathOrUri)
@@ -148,7 +151,9 @@ class WorkspaceBridge(
                         val safSize = child.length()
                         val safMod = child.lastModified()
                         val prev = existingIndex.files[rel]
-                        val unchanged = prev != null &&
+                        val unchanged = !forceCheck &&
+                            prev != null &&
+                            safMod > 0L &&
                             localTarget.isFile &&
                             prev.sizeBytes == safSize &&
                             prev.safLastModified == safMod &&
@@ -350,6 +355,12 @@ class WorkspaceBridge(
                 ).getOrThrow()
                 val destUriStr = destUri.toString()
                 seedBridgeFromClonedDir(sourceWorkDir, destUriStr)
+                if (!project.isExternalSaf && sourceWorkDir.exists()) {
+                    val srcRoot = internalWorkspaceManager.getWorkspacesRoot(defaultSubdir, project.storageMode).canonicalFile
+                    if (isStrictChild(srcRoot, sourceWorkDir)) {
+                        sourceWorkDir.deleteRecursively()
+                    }
+                }
                 settingsRepository.addSafWorkspaceUri(destUriStr)
                 settingsRepository.unhideProjectId(destUriStr)
                 val movedDoc = safWorkspaceManager.getWorkspaceForTreeUri(destUri)
@@ -379,6 +390,10 @@ class WorkspaceBridge(
                         if (isStrictChild(srcRoot, sourceWorkDir)) {
                             sourceWorkDir.deleteRecursively()
                         }
+                    } else if (project.isExternalSaf) {
+                        settingsRepository.removeSafWorkspaceUri(project.rootPathOrUri)
+                        getBridgeWorkDir(project.rootPathOrUri).deleteRecursively()
+                        getBridgeMetaFile(project.rootPathOrUri).delete()
                     }
                 }
                 settingsRepository.unhideProjectId(targetDir.absolutePath)

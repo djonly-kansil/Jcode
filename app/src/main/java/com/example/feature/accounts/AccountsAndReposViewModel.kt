@@ -326,69 +326,74 @@ class AccountsAndReposViewModel(
             _uiState.update { it.copy(isCloning = true, cloneProgressText = "Preparing clone...", errorMessage = null) }
             val defaultSubdir = container.settingsRepository.settingsFlow.first().defaultWorkspaceSubdir
             val effectiveSubdir = customSubdir.trim().ifBlank { defaultSubdir }
-            val storageMode = when (destinationMode) {
-                CloneDestinationMode.INTERNAL, CloneDestinationMode.EXTERNAL_SAF -> WorkspaceStorageMode.INTERNAL
-                CloneDestinationMode.EXTERNAL_APP_DATA -> WorkspaceStorageMode.EXTERNAL_APP_DATA
-            }
-            val root = container.internalWorkspaceManager.getWorkspacesRoot(effectiveSubdir, storageMode)
             val safeFolder = folderName.trim().ifBlank {
                 cleanUrl.substringAfterLast('/').removeSuffix(".git").ifBlank { "cloned-repo" }
             }.replace(Regex("[^A-Za-z0-9._-]"), "-")
-            val destDir = File(root, safeFolder)
 
-            val account = accountId?.let { id -> accounts.value.firstOrNull { it.id == id } }
-            val token = account?.let { container.credentialStore.getDecryptedToken(it.id) }
-            val creds = container.jgitEngine.buildCredentialsProvider(account?.username, token)
+            val stagingRoot: File? = if (destinationMode == CloneDestinationMode.EXTERNAL_SAF) {
+                File(container.appCacheDir, "jcode_clone_staging/${UUID.randomUUID()}").apply { mkdirs() }
+            } else {
+                null
+            }
 
-            container.jgitEngine.cloneRepository(
-                remoteUrl = cleanUrl,
-                targetDir = destDir,
-                credentialsProvider = creds,
-                onProgress = { msg -> _uiState.update { it.copy(cloneProgressText = msg) } },
-                isCancelled = { cloneCancelled }
-            ).onSuccess { clonedDir ->
-                if (account != null) {
-                    container.credentialStore.bindRemoteToAccount(cleanUrl, account.id)
+            try {
+                val storageMode = when (destinationMode) {
+                    CloneDestinationMode.INTERNAL, CloneDestinationMode.EXTERNAL_SAF -> WorkspaceStorageMode.INTERNAL
+                    CloneDestinationMode.EXTERNAL_APP_DATA -> WorkspaceStorageMode.EXTERNAL_APP_DATA
                 }
-                val localWorkspace = ProjectWorkspace(
-                    id = clonedDir.absolutePath,
-                    name = clonedDir.name,
-                    rootPathOrUri = clonedDir.absolutePath,
-                    isExternalSaf = false,
-                    isGitRepo = true,
-                    storageMode = storageMode
+                val destDir = if (stagingRoot != null) {
+                    File(stagingRoot, safeFolder)
+                } else {
+                    val root = container.internalWorkspaceManager.getWorkspacesRoot(effectiveSubdir, storageMode)
+                    File(root, safeFolder)
+                }
+
+                val account = accountId?.let { id -> accounts.value.firstOrNull { it.id == id } }
+                val token = account?.let { container.credentialStore.getDecryptedToken(it.id) }
+                val creds = container.jgitEngine.buildCredentialsProvider(account?.username, token)
+
+                val cloneResult = container.jgitEngine.cloneRepository(
+                    remoteUrl = cleanUrl,
+                    targetDir = destDir,
+                    credentialsProvider = creds,
+                    onProgress = { msg -> _uiState.update { it.copy(cloneProgressText = msg) } },
+                    isCancelled = { cloneCancelled }
                 )
 
-                var finalWorkspace = localWorkspace
-                if (destinationMode == CloneDestinationMode.EXTERNAL_SAF && !safTreeUriString.isNullOrBlank()) {
-                    _uiState.update { it.copy(cloneProgressText = "Syncing repository files to external folder...") }
-                    val safUri = Uri.parse(safTreeUriString)
-                    container.safWorkspaceManager.takePersistablePermission(safUri)
-                    val exportRes = container.safWorkspaceManager.exportInternalDirToSafTree(
-                        sourceDir = clonedDir,
-                        targetTreeUri = safUri,
-                        subfolderName = if (createSafSubfolder) safeFolder else null,
-                        onProgress = { msg -> _uiState.update { st -> st.copy(cloneProgressText = msg) } }
-                    )
-                    if (exportRes.isFailure) {
-                        _uiState.update {
-                            it.copy(
-                                isCloning = false,
-                                cloneProgressText = "",
-                                errorMessage = exportRes.exceptionOrNull()?.message ?: "Failed syncing to external folder."
-                            )
-                        }
-                        return@launch
+                cloneResult.onSuccess { clonedDir ->
+                    if (account != null) {
+                        container.credentialStore.bindRemoteToAccount(cleanUrl, account.id)
                     }
-                    val targetSafUri = exportRes.getOrThrow()
-                    val targetSafUriStr = targetSafUri.toString()
-                    container.workspaceBridge.seedBridgeFromClonedDir(clonedDir, targetSafUriStr)
-                    container.settingsRepository.addSafWorkspaceUri(targetSafUriStr)
-                    container.settingsRepository.unhideProjectId(targetSafUriStr)
-                    if (openSafAfterClone) {
+
+                    val finalWorkspace: ProjectWorkspace = if (destinationMode == CloneDestinationMode.EXTERNAL_SAF && !safTreeUriString.isNullOrBlank()) {
+                        _uiState.update { it.copy(cloneProgressText = "Syncing repository files to external folder...") }
+                        val safUri = Uri.parse(safTreeUriString)
+                        container.safWorkspaceManager.takePersistablePermission(safUri)
+                        val exportRes = container.safWorkspaceManager.exportInternalDirToSafTree(
+                            sourceDir = clonedDir,
+                            targetTreeUri = safUri,
+                            subfolderName = if (createSafSubfolder) safeFolder else null,
+                            onProgress = { msg -> _uiState.update { st -> st.copy(cloneProgressText = msg) } }
+                        )
+                        if (exportRes.isFailure) {
+                            _uiState.update {
+                                it.copy(
+                                    isCloning = false,
+                                    cloneProgressText = "",
+                                    errorMessage = exportRes.exceptionOrNull()?.message ?: "Failed syncing to external folder."
+                                )
+                            }
+                            return@launch
+                        }
+                        val targetSafUri = exportRes.getOrThrow()
+                        val targetSafUriStr = targetSafUri.toString()
+                        container.workspaceBridge.seedBridgeFromClonedDir(clonedDir, targetSafUriStr)
+                        container.settingsRepository.addSafWorkspaceUri(targetSafUriStr)
+                        container.settingsRepository.unhideProjectId(targetSafUriStr)
+
                         val displayName = if (createSafSubfolder) safeFolder else (container.safWorkspaceManager.getFolderDisplayName(safUri) ?: safeFolder)
                         val safWorkspace = container.safWorkspaceManager.getWorkspaceForTreeUri(targetSafUri)
-                        finalWorkspace = (safWorkspace ?: ProjectWorkspace(
+                        (safWorkspace ?: ProjectWorkspace(
                             id = targetSafUriStr,
                             name = displayName,
                             rootPathOrUri = targetSafUriStr,
@@ -399,25 +404,36 @@ class AccountsAndReposViewModel(
                             isGitRepo = true,
                             displayPath = container.workspaceBridge.formatSafDisplayPath(targetSafUri, displayName)
                         )
+                    } else {
+                        ProjectWorkspace(
+                            id = clonedDir.absolutePath,
+                            name = clonedDir.name,
+                            rootPathOrUri = clonedDir.absolutePath,
+                            isExternalSaf = false,
+                            isGitRepo = true,
+                            storageMode = storageMode
+                        )
+                    }
+
+                    _uiState.update {
+                        it.copy(
+                            isCloning = false,
+                            cloneProgressText = "",
+                            feedbackMessage = "Cloned '${finalWorkspace.name}'."
+                        )
+                    }
+                    onCloned(finalWorkspace)
+                }.onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isCloning = false,
+                            cloneProgressText = "",
+                            errorMessage = if (cloneCancelled) "Clone cancelled." else (err.message ?: "Clone failed.")
+                        )
                     }
                 }
-
-                _uiState.update {
-                    it.copy(
-                        isCloning = false,
-                        cloneProgressText = "",
-                        feedbackMessage = "Cloned '${finalWorkspace.name}'."
-                    )
-                }
-                onCloned(finalWorkspace)
-            }.onFailure { err ->
-                _uiState.update {
-                    it.copy(
-                        isCloning = false,
-                        cloneProgressText = "",
-                        errorMessage = if (cloneCancelled) "Clone cancelled." else (err.message ?: "Clone failed.")
-                    )
-                }
+            } finally {
+                stagingRoot?.deleteRecursively()
             }
         }
     }

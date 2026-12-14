@@ -290,4 +290,114 @@ class JCodeSystemIntegrationTest {
             assertFalse(File(projB.rootPathOrUri).exists())
         }
     }
+
+    @Test
+    fun `termux system scope uses HOME and shared PREFIX across terminals while internal workspaces filter jcode runtime dirs`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val container = AppContainer(context)
+
+        // Ensure runtime jcode_* folders exist in appFilesDir and verify InternalWorkspaceManager never exposes them
+        container.termuxHomeDir.mkdirs()
+        File(container.appFilesDir, "jcode_pkg").mkdirs()
+        File(container.appFilesDir, "jcode_saf_bridge").mkdirs()
+        File(container.appFilesDir, "jcode_home").mkdirs()
+        val projDir = container.internalWorkspaceManager.createProject(
+            name = "clean-proj",
+            template = com.example.storage.InternalWorkspaceManager.ProjectTemplate.EMPTY
+        ).getOrThrow()
+
+        val listedInternal = container.internalWorkspaceManager.listProjects("workspaces", WorkspaceStorageMode.INTERNAL)
+        assertTrue(listedInternal.any { it.name == "clean-proj" })
+        assertFalse(listedInternal.any { it.name.startsWith("jcode_") })
+
+        // Root '.' subdir gets sanitized away from appFilesDir so runtime dirs aren't exposed
+        val sanitizedProjects = container.internalWorkspaceManager.listProjects(".", WorkspaceStorageMode.INTERNAL)
+        assertFalse(sanitizedProjects.any { it.name.startsWith("jcode_") })
+
+        // Before pkg install nodejs, node -v at Level 1 requires Level 2 or $PREFIX
+        container.pkgManager.uninstall(listOf("nodejs", "nodejs-lts"))
+        val nodeBefore = container.commandEngine.executeWithLevel(
+            commandLine = "node -v",
+            projectRoot = File(projDir.rootPathOrUri),
+            currentDir = container.termuxHomeDir,
+            gitAuthorName = "Dev",
+            gitAuthorEmail = "dev@jcode.local",
+            activeLevel = 1,
+            scopeMode = com.example.terminal.TerminalScopeMode.TERMUX_SYSTEM
+        )
+        assertTrue(nodeBefore.stderr.contains("Level 2") || nodeBefore.stderr.contains("\$PREFIX"))
+
+        // Install nodejs into shared $PREFIX via pkg -> populates jcode_pkg/usr/bin/node and unlocks both terminals
+        val installNode = container.pkgManager.install(listOf("nodejs"))
+        assertTrue(installNode.success)
+        assertNotNull(container.pkgManager.resolvePrefixBinary("node"))
+
+        val nodeTermux = container.commandEngine.executeWithLevel(
+            commandLine = "node -v",
+            projectRoot = File(projDir.rootPathOrUri),
+            currentDir = container.termuxHomeDir,
+            gitAuthorName = "Dev",
+            gitAuthorEmail = "dev@jcode.local",
+            activeLevel = 1,
+            scopeMode = com.example.terminal.TerminalScopeMode.TERMUX_SYSTEM
+        )
+        assertTrue(nodeTermux.stdout.contains("v22"))
+
+        val nodeProject = container.commandEngine.executeWithLevel(
+            commandLine = "node -v",
+            projectRoot = File(projDir.rootPathOrUri),
+            currentDir = File(projDir.rootPathOrUri),
+            gitAuthorName = "Dev",
+            gitAuthorEmail = "dev@jcode.local",
+            activeLevel = 1,
+            scopeMode = com.example.terminal.TerminalScopeMode.PROJECT
+        )
+        assertTrue(nodeProject.stdout.contains("v22"))
+
+        // which node points into shared $PREFIX/bin
+        val whichNode = container.commandEngine.executeWithLevel(
+            commandLine = "which node",
+            projectRoot = File(projDir.rootPathOrUri),
+            currentDir = container.termuxHomeDir,
+            gitAuthorName = "Dev",
+            gitAuthorEmail = "dev@jcode.local",
+            activeLevel = 1,
+            scopeMode = com.example.terminal.TerminalScopeMode.TERMUX_SYSTEM
+        )
+        assertTrue(whichNode.stdout.contains(container.pkgManager.getPrefixBinDir().absolutePath))
+
+        // Termux navigation (~, $PREFIX) and exitOverlay + rm root protection
+        val cdPrefix = container.commandEngine.executeWithLevel(
+            commandLine = "cd \$PREFIX",
+            projectRoot = File(projDir.rootPathOrUri),
+            currentDir = container.termuxHomeDir,
+            gitAuthorName = "Dev",
+            gitAuthorEmail = "dev@jcode.local",
+            activeLevel = 1,
+            scopeMode = com.example.terminal.TerminalScopeMode.TERMUX_SYSTEM
+        )
+        assertEquals(container.pkgManager.getPrefixDir().canonicalFile, cdPrefix.newWorkingDir?.canonicalFile)
+
+        val rmHome = container.commandEngine.executeWithLevel(
+            commandLine = "rm ~",
+            projectRoot = File(projDir.rootPathOrUri),
+            currentDir = container.termuxHomeDir,
+            gitAuthorName = "Dev",
+            gitAuthorEmail = "dev@jcode.local",
+            activeLevel = 1,
+            scopeMode = com.example.terminal.TerminalScopeMode.TERMUX_SYSTEM
+        )
+        assertTrue(rmHome.stderr.contains("refusing"))
+
+        val exitOut = container.commandEngine.executeWithLevel(
+            commandLine = "exit",
+            projectRoot = File(projDir.rootPathOrUri),
+            currentDir = container.termuxHomeDir,
+            gitAuthorName = "Dev",
+            gitAuthorEmail = "dev@jcode.local",
+            activeLevel = 1,
+            scopeMode = com.example.terminal.TerminalScopeMode.TERMUX_SYSTEM
+        )
+        assertTrue(exitOut.exitOverlay)
+    }
 }

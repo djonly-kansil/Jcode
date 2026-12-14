@@ -18,16 +18,19 @@ import java.io.File
 
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
+    val appFilesDir: File = appContext.filesDir
+    val appCacheDir: File = appContext.cacheDir
+    val termuxHomeDir: File = File(appFilesDir, "jcode_home").apply { mkdirs() }
 
     val settingsRepository = SettingsRepository(appContext)
     val internalWorkspaceManager = InternalWorkspaceManager(
-        appFilesDir = appContext.filesDir,
+        appFilesDir = appFilesDir,
         externalAppFilesDir = appContext.getExternalFilesDir(null)
     )
     val safWorkspaceManager = SafWorkspaceManager(appContext)
     val workspaceBridge = WorkspaceBridge(
         context = appContext,
-        appFilesDir = appContext.filesDir,
+        appFilesDir = appFilesDir,
         internalWorkspaceManager = internalWorkspaceManager,
         safWorkspaceManager = safWorkspaceManager,
         settingsRepository = settingsRepository
@@ -36,20 +39,23 @@ class AppContainer(context: Context) {
 
     val cryptoManager = KeystoreCryptoManager()
     val credentialStore = EncryptedCredentialStore(
-        storeDir = File(appContext.filesDir, "jcode_credentials"),
+        storeDir = File(appFilesDir, "jcode_credentials"),
         cipher = cryptoManager
     )
 
     val jgitEngine = JGitEngine()
     val gitProviderClient = GitProviderClient()
-    val lspManager = LspServerManager(appContext.filesDir, settingsRepository)
-    val linuxRuntimeManager = LinuxRuntimeManager(appContext.filesDir, settingsRepository)
-    val pkgManager = TermuxPackageManager(appContext.filesDir)
+    val lspManager = LspServerManager(appFilesDir, settingsRepository)
+    val linuxRuntimeManager = LinuxRuntimeManager(appFilesDir, settingsRepository)
+    val pkgManager = TermuxPackageManager(appFilesDir)
     val commandEngine = NativeCommandEngine(
         jgitEngine = jgitEngine,
         credentialStore = credentialStore,
         pkgManager = pkgManager,
         lspManager = lspManager,
-        linuxRuntimeManager = linuxRuntimeManager
+        linuxRuntimeManager = linuxRuntimeManager,
+        termuxHomeDir = termuxHomeDir,
+        internalWorkspacesBaseDir = appFilesDir,
+        externalAppDataBaseDir = appContext.getExternalFilesDir(null)
     )
 }

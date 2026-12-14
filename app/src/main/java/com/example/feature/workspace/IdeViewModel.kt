@@ -15,10 +15,12 @@ import com.example.core.model.LspDiagnostic
 import com.example.core.model.LspServerConfig
 import com.example.core.model.PreviewConsoleEntry
 import com.example.core.model.ProjectWorkspace
+import com.example.core.model.SystemTerminalWindowMode
 import com.example.core.model.TerminalEntry
 import com.example.core.model.TerminalLineKind
 import com.example.core.model.WorkspaceStorageMode
 import com.example.storage.InternalWorkspaceManager
+import com.example.terminal.TerminalScopeMode
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -48,6 +50,7 @@ data class IdeWorkspaceUiState(
     val isInitializing: Boolean = true,
     val activeProject: ProjectWorkspace? = null,
     val projects: List<ProjectWorkspace> = emptyList(),
+    val sidebarSystemMode: WorkspaceStorageMode = WorkspaceStorageMode.INTERNAL,
     val expandedFolders: Set<String> = emptySet(),
     val folderChildren: Map<String, List<FileNode>> = emptyMap(),
     val fileSearchQuery: String = "",
@@ -63,15 +66,31 @@ data class IdeWorkspaceUiState(
     val findCaseSensitive: Boolean = false,
     val isBottomPanelOpen: Boolean = false,
     val activeBottomTab: BottomPanelTab = BottomPanelTab.TERMINAL,
+    val bottomPanelHeightDp: Float = 260f,
     val terminalLines: List<TerminalEntry> = listOf(
         TerminalEntry(
             id = "welcome",
-            text = "JCode Native Shell — type 'help' for built-in file & Git commands.",
+            text = "JCode Project Terminal — type 'help' for project & Git commands.",
             kind = TerminalLineKind.INFO
         )
     ),
     val terminalCwdPath: String = "",
     val isTerminalRunning: Boolean = false,
+    val selectedTerminalLineIds: Set<String> = emptySet(),
+    val terminalCommandHistory: List<String> = emptyList(),
+    val isSystemTerminalOpen: Boolean = false,
+    val systemTerminalWindowMode: SystemTerminalWindowMode = SystemTerminalWindowMode.HALF_SCREEN,
+    val systemTerminalLines: List<TerminalEntry> = listOf(
+        TerminalEntry(
+            id = "termux_welcome",
+            text = "JCode Termux Terminal — \$HOME & shared \$PREFIX ready. Type 'help' or 'pkg list-installed'.",
+            kind = TerminalLineKind.INFO
+        )
+    ),
+    val systemTerminalCwdPath: String = "",
+    val isSystemTerminalRunning: Boolean = false,
+    val selectedSystemTerminalLineIds: Set<String> = emptySet(),
+    val systemTerminalCommandHistory: List<String> = emptyList(),
     val previewConsoleEntries: List<PreviewConsoleEntry> = emptyList(),
     val previewEntryFilePath: String? = null,
     val statusBanner: String? = null,
@@ -123,14 +142,35 @@ class IdeWorkspaceViewModel(
     init {
         viewModelScope.launch {
             container.credentialStore.load()
+            container.termuxHomeDir.mkdirs()
+            val homePath = container.termuxHomeDir.absolutePath
+            val prefixPath = container.pkgManager.getPrefixPath()
             val currentSettings = container.settingsRepository.settingsFlow.first()
             val starter = container.internalWorkspaceManager.ensureStarterProject(currentSettings.defaultWorkspaceSubdir)
             val savedActiveId = container.settingsRepository.activeProjectIdFlow.first()
             val allProjects = loadAllProjects(currentSettings.defaultWorkspaceSubdir)
             val chosen = allProjects.firstOrNull { it.id == savedActiveId } ?: starter
             switchProject(chosen, openDefaultFile = true)
-            _uiState.update { it.copy(isInitializing = false, projects = allProjects) }
+            _uiState.update {
+                it.copy(
+                    isInitializing = false,
+                    projects = allProjects,
+                    sidebarSystemMode = chosen.storageMode,
+                    systemTerminalCwdPath = homePath,
+                    systemTerminalLines = listOf(
+                        TerminalEntry(
+                            id = "termux_welcome",
+                            text = "Welcome to JCode Termux!\nHOME=$homePath\nPREFIX=$prefixPath\nType 'help', 'pkg list-installed', or 'which node'.",
+                            kind = TerminalLineKind.INFO
+                        )
+                    )
+                )
+            }
         }
+    }
+
+    fun setSidebarSystemMode(mode: WorkspaceStorageMode) {
+        _uiState.update { it.copy(sidebarSystemMode = mode) }
     }
 
     private suspend fun loadAllProjects(subdir: String): List<ProjectWorkspace> {
@@ -449,6 +489,9 @@ class IdeWorkspaceViewModel(
                 container.internalWorkspaceManager.createFile(project.rootPathOrUri, parentDirPathOrUri, fileName)
             }
             res.onSuccess { created ->
+                if (project.isExternalSaf) {
+                    container.workspaceBridge.syncSafToBridge(project, forceCheck = true)
+                }
                 loadFolderChildren(parentDirPathOrUri, 0)
                 refreshGitStatusDebounced()
                 openFileNode(created)
@@ -465,6 +508,9 @@ class IdeWorkspaceViewModel(
                 container.internalWorkspaceManager.createFolder(project.rootPathOrUri, parentDirPathOrUri, folderName)
             }
             res.onSuccess { created ->
+                if (project.isExternalSaf) {
+                    container.workspaceBridge.syncSafToBridge(project, forceCheck = true)
+                }
                 _uiState.update { it.copy(expandedFolders = it.expandedFolders + created.pathOrUri) }
                 loadFolderChildren(parentDirPathOrUri, 0)
             }.onFailure { postError(it.message ?: "Could not create folder.") }
@@ -480,6 +526,9 @@ class IdeWorkspaceViewModel(
                 container.internalWorkspaceManager.rename(project.rootPathOrUri, node.pathOrUri, newName)
             }
             res.onSuccess { renamed ->
+                if (project.isExternalSaf) {
+                    container.workspaceBridge.syncSafToBridge(project, forceCheck = true)
+                }
                 _uiState.update { state ->
                     val updatedTabs = state.openTabs.map { tab ->
                         if (tab.pathOrUri == node.pathOrUri) {
@@ -520,6 +569,9 @@ class IdeWorkspaceViewModel(
                         state.copy(openTabs = remaining, activeTabId = nextActive)
                     }
                 }
+            }
+            if (project.isExternalSaf) {
+                container.workspaceBridge.syncSafToBridge(project, forceCheck = true)
             }
             _uiState.update { it.copy(multiSelectPaths = emptySet(), isMultiSelectMode = false) }
             refreshExplorerTree()
@@ -759,6 +811,9 @@ class IdeWorkspaceViewModel(
                         }
                     )
                 }
+                if (project.isExternalSaf) {
+                    container.workspaceBridge.syncSafToBridge(project, forceCheck = true)
+                }
                 refreshExplorerTree()
                 refreshGitStatusDebounced()
                 if (!silent) postStatus("Saved ${tab.fileName}.")
@@ -790,6 +845,40 @@ class IdeWorkspaceViewModel(
         }
     }
 
+    fun updateBottomPanelHeight(heightDp: Float) {
+        _uiState.update { it.copy(bottomPanelHeightDp = heightDp.coerceIn(140f, 680f)) }
+    }
+
+    fun toggleTerminalLineSelection(lineId: String) {
+        _uiState.update { state ->
+            val next = if (lineId in state.selectedTerminalLineIds) {
+                state.selectedTerminalLineIds - lineId
+            } else {
+                state.selectedTerminalLineIds + lineId
+            }
+            state.copy(selectedTerminalLineIds = next)
+        }
+    }
+
+    fun selectAllTerminalLines() {
+        _uiState.update { state ->
+            state.copy(selectedTerminalLineIds = state.terminalLines.map { it.id }.toSet())
+        }
+    }
+
+    fun clearTerminalLineSelection() {
+        _uiState.update { it.copy(selectedTerminalLineIds = emptySet()) }
+    }
+
+    fun getSelectedTerminalText(): String {
+        val state = _uiState.value
+        val selected = state.selectedTerminalLineIds
+        return state.terminalLines.filter { it.id in selected }.joinToString("\n") { it.text }
+    }
+
+    fun getAllTerminalText(): String =
+        _uiState.value.terminalLines.joinToString("\n") { it.text }
+
     fun executeTerminalCommand(commandLine: String) {
         val project = _uiState.value.activeProject ?: return
         val rootDir = container.workspaceBridge.getWorkingDirectory(project)
@@ -797,7 +886,12 @@ class IdeWorkspaceViewModel(
         val rawCwd = _uiState.value.terminalCwdPath.takeIf { it.isNotBlank() }?.let { File(it) }
         val cwd = if (rawCwd != null && rawCwd.canonicalPath.startsWith(rootDir.canonicalPath)) rawCwd else rootDir
         appendTerminalEntry(TerminalEntry(UUID.randomUUID().toString(), "$ $commandLine", TerminalLineKind.COMMAND))
-        _uiState.update { it.copy(isTerminalRunning = true) }
+        _uiState.update { state ->
+            val nextHistory = if (commandLine.isNotBlank() && state.terminalCommandHistory.lastOrNull() != commandLine) {
+                (state.terminalCommandHistory + commandLine).takeLast(50)
+            } else state.terminalCommandHistory
+            state.copy(isTerminalRunning = true, terminalCommandHistory = nextHistory)
+        }
 
         viewModelScope.launch {
             if (project.isExternalSaf) {
@@ -813,10 +907,18 @@ class IdeWorkspaceViewModel(
                 gitAuthorEmail = s.gitUserEmail,
                 activeLevel = currentLevel,
                 displayRootPath = displayRoot,
-                workspaceId = project.id
+                workspaceId = project.id,
+                scopeMode = TerminalScopeMode.PROJECT,
+                workspacesSubdir = s.defaultWorkspaceSubdir
             )
             if (out.clearScreen) {
-                _uiState.update { it.copy(terminalLines = emptyList(), isTerminalRunning = false) }
+                _uiState.update {
+                    it.copy(
+                        terminalLines = emptyList(),
+                        selectedTerminalLineIds = emptySet(),
+                        isTerminalRunning = false
+                    )
+                }
                 return@launch
             }
             if (project.isExternalSaf && out.filesModified) {
@@ -848,6 +950,159 @@ class IdeWorkspaceViewModel(
 
     private fun appendTerminalEntry(entry: TerminalEntry) {
         _uiState.update { it.copy(terminalLines = (it.terminalLines + entry).takeLast(300)) }
+    }
+
+    // ===== Termux System Terminal Overlay =====
+
+    fun openSystemTerminal() {
+        _uiState.update { state ->
+            val cwd = state.systemTerminalCwdPath.ifBlank { container.termuxHomeDir.apply { mkdirs() }.absolutePath }
+            state.copy(isSystemTerminalOpen = true, systemTerminalCwdPath = cwd)
+        }
+    }
+
+    fun closeSystemTerminal() {
+        _uiState.update { it.copy(isSystemTerminalOpen = false) }
+    }
+
+    fun toggleSystemTerminalWindowMode() {
+        _uiState.update { state ->
+            val next = if (state.systemTerminalWindowMode == SystemTerminalWindowMode.HALF_SCREEN) {
+                SystemTerminalWindowMode.FULLSCREEN
+            } else {
+                SystemTerminalWindowMode.HALF_SCREEN
+            }
+            state.copy(systemTerminalWindowMode = next)
+        }
+    }
+
+    fun toggleSystemTerminalLineSelection(lineId: String) {
+        _uiState.update { state ->
+            val next = if (lineId in state.selectedSystemTerminalLineIds) {
+                state.selectedSystemTerminalLineIds - lineId
+            } else {
+                state.selectedSystemTerminalLineIds + lineId
+            }
+            state.copy(selectedSystemTerminalLineIds = next)
+        }
+    }
+
+    fun selectAllSystemTerminalLines() {
+        _uiState.update { state ->
+            state.copy(selectedSystemTerminalLineIds = state.systemTerminalLines.map { it.id }.toSet())
+        }
+    }
+
+    fun clearSystemTerminalLineSelection() {
+        _uiState.update { it.copy(selectedSystemTerminalLineIds = emptySet()) }
+    }
+
+    fun getSelectedSystemTerminalText(): String {
+        val state = _uiState.value
+        val selected = state.selectedSystemTerminalLineIds
+        return state.systemTerminalLines.filter { it.id in selected }.joinToString("\n") { it.text }
+    }
+
+    fun getAllSystemTerminalText(): String =
+        _uiState.value.systemTerminalLines.joinToString("\n") { it.text }
+
+    fun executeSystemTerminalCommand(commandLine: String) {
+        val trimmed = commandLine.trim()
+        if (trimmed.isEmpty()) return
+        val homeDir = container.termuxHomeDir.apply { mkdirs() }
+        val activeProj = _uiState.value.activeProject
+        val projectWorkDir = activeProj?.let { container.workspaceBridge.getWorkingDirectory(it) } ?: homeDir
+        val rawCwd = _uiState.value.systemTerminalCwdPath.takeIf { it.isNotBlank() }?.let { File(it) }
+        val cwd = if (rawCwd != null && rawCwd.exists()) rawCwd else homeDir
+
+        val promptPath = formatTermuxPromptPath(cwd, homeDir, container.pkgManager.getPrefixDir())
+        val cmdEntry = TerminalEntry(UUID.randomUUID().toString(), "$promptPath $ $trimmed", TerminalLineKind.COMMAND)
+        _uiState.update { state ->
+            val nextHistory = if (state.systemTerminalCommandHistory.lastOrNull() != trimmed) {
+                (state.systemTerminalCommandHistory + trimmed).takeLast(50)
+            } else state.systemTerminalCommandHistory
+            state.copy(
+                systemTerminalLines = (state.systemTerminalLines + cmdEntry).takeLast(400),
+                isSystemTerminalRunning = true,
+                systemTerminalCommandHistory = nextHistory
+            )
+        }
+
+        viewModelScope.launch {
+            val s = settings.value
+            val currentLevel = linuxModuleState.value.activeTerminalLevel
+            val out = container.commandEngine.executeWithLevel(
+                commandLine = trimmed,
+                projectRoot = projectWorkDir,
+                currentDir = cwd,
+                gitAuthorName = s.gitUserName,
+                gitAuthorEmail = s.gitUserEmail,
+                activeLevel = currentLevel,
+                displayRootPath = "",
+                workspaceId = activeProj?.id ?: "global",
+                scopeMode = TerminalScopeMode.TERMUX_SYSTEM,
+                workspacesSubdir = s.defaultWorkspaceSubdir
+            )
+            if (out.clearScreen) {
+                _uiState.update {
+                    it.copy(
+                        systemTerminalLines = emptyList(),
+                        selectedSystemTerminalLineIds = emptySet(),
+                        isSystemTerminalRunning = false
+                    )
+                }
+                return@launch
+            }
+            if (activeProj?.isExternalSaf == true && out.filesModified) {
+                val activeBridgePath = projectWorkDir.canonicalPath
+                val targetCwdPath = (out.newWorkingDir ?: cwd).canonicalPath
+                if (targetCwdPath.startsWith(activeBridgePath)) {
+                    container.workspaceBridge.syncBridgeToSaf(activeProj)
+                }
+            }
+            val added = mutableListOf<TerminalEntry>()
+            if (out.stdout.isNotBlank()) {
+                added += TerminalEntry(UUID.randomUUID().toString(), out.stdout, TerminalLineKind.STDOUT)
+            }
+            if (out.stderr.isNotBlank()) {
+                added += TerminalEntry(UUID.randomUUID().toString(), out.stderr, TerminalLineKind.STDERR)
+            }
+            _uiState.update { state ->
+                state.copy(
+                    systemTerminalLines = (state.systemTerminalLines + added).takeLast(400),
+                    systemTerminalCwdPath = out.newWorkingDir?.absolutePath ?: cwd.absolutePath,
+                    isSystemTerminalRunning = false,
+                    isSystemTerminalOpen = if (out.exitOverlay) false else state.isSystemTerminalOpen
+                )
+            }
+            out.openEditorFilePath?.let { pathToOpen ->
+                if (activeProj != null && !activeProj.isExternalSaf &&
+                    File(pathToOpen).canonicalPath.startsWith(File(activeProj.rootPathOrUri).canonicalPath)
+                ) {
+                    openFileByPath(pathToOpen)
+                }
+            }
+            if (out.filesModified) {
+                refreshProjects()
+                refreshExplorerTree()
+            }
+            if (out.gitModified || out.filesModified) {
+                refreshGitStatusDebounced(immediate = true)
+            }
+        }
+    }
+
+    private fun formatTermuxPromptPath(cwd: File, homeDir: File, prefixDir: File): String {
+        val cwdPath = cwd.canonicalPath
+        val homePath = homeDir.canonicalPath
+        val prefixPath = prefixDir.canonicalPath
+        return when {
+            cwdPath == homePath -> "~"
+            cwdPath.startsWith("$homePath/") -> "~" + cwdPath.removePrefix(homePath)
+            cwdPath == prefixPath -> "\$PREFIX"
+            cwdPath.startsWith("$prefixPath/") -> "\$PREFIX" + cwdPath.removePrefix(prefixPath)
+            else -> cwd.name.ifBlank { "/" }
+        }
     }
 
     fun addPreviewConsoleLog(level: String, message: String, source: String) {

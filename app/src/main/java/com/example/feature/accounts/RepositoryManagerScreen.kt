@@ -26,7 +26,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CloudDownload
-import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PlayArrow
@@ -67,7 +66,6 @@ import com.example.core.common.LocalAppStrings
 import com.example.core.model.CloneDestinationMode
 import com.example.core.model.GitAccount
 import com.example.core.model.GitProvider
-import com.example.core.model.ProjectWorkspace
 import com.example.core.model.RemoteRepoInfo
 import com.example.core.model.WorkspaceStorageMode
 import com.example.network.GitProviderClient
@@ -78,18 +76,9 @@ import com.example.ui.theme.JetBrainsMono
 fun RepositoryManagerScreen(
     uiState: AccountsAndReposUiState,
     accounts: List<GitAccount>,
-    localProjects: List<ProjectWorkspace>,
-    activeProject: ProjectWorkspace?,
     activeRemoteUrl: String?,
     activeBranch: String?,
-    externalAppDataAvailable: Boolean,
-    getProjectDisplayPath: (ProjectWorkspace) -> String,
     onBack: () -> Unit,
-    onSwitchLocalProject: (ProjectWorkspace) -> Unit,
-    onRenameProject: (ProjectWorkspace, String) -> Unit,
-    onRelocateProject: (ProjectWorkspace, WorkspaceStorageMode, Uri?, Boolean) -> Unit,
-    onRemoveProjectFromList: (ProjectWorkspace) -> Unit,
-    onDeleteProjectPermanently: (ProjectWorkspace) -> Unit,
     onSelectAccount: (GitAccount) -> Unit,
     onLoadRepos: (GitAccount) -> Unit,
     onCreateRemoteRepo: (GitAccount, String, String, Boolean) -> Unit,
@@ -100,12 +89,7 @@ fun RepositoryManagerScreen(
     onClearMessages: () -> Unit
 ) {
     val strings = LocalAppStrings.current
-    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
     var showCreateRepoDialog by remember { mutableStateOf(false) }
-    var renameTarget by remember { mutableStateOf<ProjectWorkspace?>(null) }
-    var relocateTarget by remember { mutableStateOf<ProjectWorkspace?>(null) }
-    var deleteTarget by remember { mutableStateOf<ProjectWorkspace?>(null) }
-    var localNotice by remember { mutableStateOf<String?>(null) }
 
     val selectedAccount = accounts.firstOrNull { it.id == uiState.selectedAccountId }
         ?: accounts.firstOrNull { it.isDefault }
@@ -148,7 +132,7 @@ fun RepositoryManagerScreen(
                 }
             }
 
-            (uiState.errorMessage ?: uiState.feedbackMessage ?: localNotice)?.let { msg ->
+            (uiState.errorMessage ?: uiState.feedbackMessage)?.let { msg ->
                 item {
                     val isErr = uiState.errorMessage != null
                     Surface(
@@ -158,36 +142,10 @@ fun RepositoryManagerScreen(
                     ) {
                         Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                             Text(msg, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-                            TextButton(onClick = {
-                                localNotice = null
-                                onClearMessages()
-                            }) { Text("OK") }
+                            TextButton(onClick = onClearMessages) { Text("OK") }
                         }
                     }
                 }
-            }
-
-            // Local Projects Manager & Switcher
-            item {
-                Text("${strings.projectManageTitle} (${localProjects.size})", style = MaterialTheme.typography.titleSmall)
-            }
-            items(localProjects, key = { "local_${it.id}" }) { proj ->
-                val isCurrent = proj.id == activeProject?.id
-                val exactPath = getProjectDisplayPath(proj)
-                LocalWorkspaceProjectCard(
-                    proj = proj,
-                    isCurrent = isCurrent,
-                    displayPath = exactPath,
-                    onSwitch = { onSwitchLocalProject(proj) },
-                    onCopyPath = {
-                        clipboard.setText(androidx.compose.ui.text.AnnotatedString(exactPath))
-                        localNotice = "${strings.projectPathCopiedMsg}: $exactPath"
-                    },
-                    onRequestRename = { renameTarget = proj },
-                    onRequestRelocate = { relocateTarget = proj },
-                    onRemoveFromList = { onRemoveProjectFromList(proj) },
-                    onRequestDeletePermanently = { deleteTarget = proj }
-                )
             }
 
             // GitHub Actions Section for current GitHub remote
@@ -304,41 +262,6 @@ fun RepositoryManagerScreen(
             }
         )
     }
-
-    renameTarget?.let { target ->
-        RenameProjectDialog(
-            project = target,
-            onDismiss = { renameTarget = null },
-            onConfirm = { newName ->
-                renameTarget = null
-                onRenameProject(target, newName)
-            }
-        )
-    }
-
-    relocateTarget?.let { target ->
-        RelocateProjectDialog(
-            project = target,
-            externalAppDataAvailable = externalAppDataAvailable,
-            onDismiss = { relocateTarget = null },
-            onConfirm = { mode, safUri, createSub ->
-                relocateTarget = null
-                onRelocateProject(target, mode, safUri, createSub)
-            }
-        )
-    }
-
-    deleteTarget?.let { target ->
-        PermanentDeleteProjectDialog(
-            project = target,
-            exactLocation = getProjectDisplayPath(target),
-            onDismiss = { deleteTarget = null },
-            onConfirm = {
-                deleteTarget = null
-                onDeleteProjectPermanently(target)
-            }
-        )
-    }
 }
 
 @Composable
@@ -434,8 +357,7 @@ fun CloneRepositoryScreen(
         destinationMode: CloneDestinationMode,
         customSubdir: String,
         safTreeUriString: String?,
-        createSafSubfolder: Boolean,
-        openSafAfterClone: Boolean
+        createSafSubfolder: Boolean
     ) -> Unit,
     onCancelClone: () -> Unit,
     onOpenAccounts: () -> Unit
@@ -463,7 +385,6 @@ fun CloneRepositoryScreen(
     var selectedSafUri by remember { mutableStateOf<Uri?>(null) }
     var selectedSafFolderName by remember { mutableStateOf("") }
     var createSafSubfolder by remember { mutableStateOf(true) }
-    var openSafAfterClone by remember { mutableStateOf(true) }
 
     val safFolderPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
@@ -636,19 +557,6 @@ fun CloneRepositoryScreen(
                             Checkbox(checked = createSafSubfolder, onCheckedChange = { createSafSubfolder = it })
                             Text(strings.cloneCreateSubfolderInSaf, style = MaterialTheme.typography.bodySmall)
                         }
-                        Text(strings.cloneOpenAfterModeLabel, style = MaterialTheme.typography.labelMedium)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilterChip(
-                                selected = openSafAfterClone,
-                                onClick = { openSafAfterClone = true },
-                                label = { Text(strings.cloneOpenSafDirectly) }
-                            )
-                            FilterChip(
-                                selected = !openSafAfterClone,
-                                onClick = { openSafAfterClone = false },
-                                label = { Text(strings.cloneOpenInternalGitCopy) }
-                            )
-                        }
                     }
 
                     val repoSegment = folderName.ifBlank { "<repo>" }
@@ -713,8 +621,7 @@ fun CloneRepositoryScreen(
                             destinationMode,
                             customSubdir,
                             selectedSafUri?.toString(),
-                            createSafSubfolder,
-                            openSafAfterClone
+                            createSafSubfolder
                         )
                     },
                     enabled = canClone,
