@@ -25,6 +25,8 @@ enum class CodeLanguage(
     RUST("rust", "Rust", "RS", setOf("rs")),
     GO("go", "Go", "GO", setOf("go")),
     RUBY("ruby", "Ruby", "RB", setOf("rb", "rake", "gemspec")),
+    DART("dart", "Dart", "DRT", setOf("dart")),
+    LUA("lua", "Lua", "LUA", setOf("lua")),
     PLAINTEXT("plaintext", "Plain Text", "TXT", setOf("txt", "log", "gitignore", "env", "properties"));
 
     companion object {

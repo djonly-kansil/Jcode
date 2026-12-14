@@ -381,17 +381,24 @@ class AccountsAndReposViewModel(
                         return@launch
                     }
                     val targetSafUri = exportRes.getOrThrow()
-                    container.settingsRepository.addSafWorkspaceUri(targetSafUri.toString())
+                    val targetSafUriStr = targetSafUri.toString()
+                    container.workspaceBridge.seedBridgeFromClonedDir(clonedDir, targetSafUriStr)
+                    container.settingsRepository.addSafWorkspaceUri(targetSafUriStr)
+                    container.settingsRepository.unhideProjectId(targetSafUriStr)
                     if (openSafAfterClone) {
-                        finalWorkspace = container.safWorkspaceManager.getWorkspaceForTreeUri(targetSafUri)
-                            ?: ProjectWorkspace(
-                                id = targetSafUri.toString(),
-                                name = if (createSafSubfolder) safeFolder else (container.safWorkspaceManager.getFolderDisplayName(safUri) ?: safeFolder),
-                                rootPathOrUri = targetSafUri.toString(),
-                                isExternalSaf = true,
-                                isGitRepo = false,
-                                storageMode = WorkspaceStorageMode.EXTERNAL_SAF
-                            )
+                        val displayName = if (createSafSubfolder) safeFolder else (container.safWorkspaceManager.getFolderDisplayName(safUri) ?: safeFolder)
+                        val safWorkspace = container.safWorkspaceManager.getWorkspaceForTreeUri(targetSafUri)
+                        finalWorkspace = (safWorkspace ?: ProjectWorkspace(
+                            id = targetSafUriStr,
+                            name = displayName,
+                            rootPathOrUri = targetSafUriStr,
+                            isExternalSaf = true,
+                            isGitRepo = true,
+                            storageMode = WorkspaceStorageMode.EXTERNAL_SAF
+                        )).copy(
+                            isGitRepo = true,
+                            displayPath = container.workspaceBridge.formatSafDisplayPath(targetSafUri, displayName)
+                        )
                     }
                 }
 

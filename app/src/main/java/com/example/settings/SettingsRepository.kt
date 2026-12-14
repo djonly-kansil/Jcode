@@ -29,6 +29,7 @@ class SettingsRepository(private val context: Context) {
         val ACTIVE_PROJECT_ID = stringPreferencesKey("active_project_id")
         val LSP_CONFIGS = stringPreferencesKey("lsp_configs_json")
         val LINUX_STATE = stringPreferencesKey("linux_module_state_json")
+        val HIDDEN_PROJECT_IDS = stringPreferencesKey("hidden_project_ids_json")
     }
 
     val settingsFlow: Flow<IdeSettings> = context.jcodeDataStore.data.map { prefs ->
@@ -47,6 +48,12 @@ class SettingsRepository(private val context: Context) {
         prefs[Keys.SAF_WORKSPACES]?.let { raw ->
             runCatching { json.decodeFromString<List<String>>(raw) }.getOrNull()
         } ?: emptyList()
+    }
+
+    val hiddenProjectIdsFlow: Flow<Set<String>> = context.jcodeDataStore.data.map { prefs ->
+        prefs[Keys.HIDDEN_PROJECT_IDS]?.let { raw ->
+            runCatching { json.decodeFromString<Set<String>>(raw) }.getOrNull()
+        } ?: emptySet()
     }
 
     val activeProjectIdFlow: Flow<String?> = context.jcodeDataStore.data.map { prefs ->
@@ -100,6 +107,24 @@ class SettingsRepository(private val context: Context) {
                 runCatching { json.decodeFromString<List<String>>(raw) }.getOrNull()
             } ?: emptyList()
             prefs[Keys.SAF_WORKSPACES] = json.encodeToString(current.filterNot { it == uri })
+        }
+    }
+
+    suspend fun hideProjectId(id: String) {
+        context.jcodeDataStore.edit { prefs ->
+            val current = prefs[Keys.HIDDEN_PROJECT_IDS]?.let { raw ->
+                runCatching { json.decodeFromString<Set<String>>(raw) }.getOrNull()
+            } ?: emptySet()
+            prefs[Keys.HIDDEN_PROJECT_IDS] = json.encodeToString(current + id)
+        }
+    }
+
+    suspend fun unhideProjectId(id: String) {
+        context.jcodeDataStore.edit { prefs ->
+            val current = prefs[Keys.HIDDEN_PROJECT_IDS]?.let { raw ->
+                runCatching { json.decodeFromString<Set<String>>(raw) }.getOrNull()
+            } ?: emptySet()
+            prefs[Keys.HIDDEN_PROJECT_IDS] = json.encodeToString(current - id)
         }
     }
 

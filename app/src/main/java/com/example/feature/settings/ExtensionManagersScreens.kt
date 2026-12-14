@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -17,15 +18,20 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SystemUpdate
@@ -64,7 +70,10 @@ import com.example.core.common.LocalAppStrings
 import com.example.core.model.AppLanguage
 import com.example.core.model.LspCompatibilityStatus
 import com.example.core.model.LspInstallStatus
+import com.example.core.model.LspLogEntry
+import com.example.core.model.LspRuntimeState
 import com.example.core.model.LspServerConfig
+import com.example.core.model.LspSessionStatus
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.LocalJCodeColors
 import kotlinx.coroutines.launch
@@ -80,6 +89,9 @@ private enum class LspFilterTab {
 fun LspManagerScreen(
     configs: List<LspServerConfig>,
     installingProgress: Map<String, Float>,
+    sessionStatuses: Map<String, LspSessionStatus>,
+    lspLogs: List<LspLogEntry>,
+    activeWorkspaceId: String,
     appLanguage: AppLanguage,
     storageUsedBytes: Long,
     getServerDirPath: (String) -> String,
@@ -88,6 +100,8 @@ fun LspManagerScreen(
     onUpdateServer: (String) -> Unit,
     onUninstallServer: (String) -> Unit,
     onToggleServer: (String, Boolean) -> Unit,
+    onRestartServer: (String) -> Unit,
+    onRepairServer: (String) -> Unit,
     onUpdateCommand: (String, String) -> Unit,
     onUpdateCustomUrl: (String, String) -> Unit,
     onBack: () -> Unit
@@ -95,6 +109,8 @@ fun LspManagerScreen(
     val strings = LocalAppStrings.current
     val isIndonesian = appLanguage == AppLanguage.INDONESIAN
     var editingServer by remember { mutableStateOf<LspServerConfig?>(null) }
+    var showProcessesDialog by remember { mutableStateOf(false) }
+    var showLogsDialog by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var selectedFilter by remember { mutableStateOf(LspFilterTab.ALL) }
     val snackbarHostState = remember { SnackbarHostState() }
@@ -105,6 +121,11 @@ fun LspManagerScreen(
     }
     val enabledCount = configs.count {
         it.isEnabled && (it.installStatus == LspInstallStatus.INSTALLED || it.installStatus == LspInstallStatus.UPDATE_AVAILABLE)
+    }
+    val runningProcesses = sessionStatuses.values.filter {
+        it.runtimeState == LspRuntimeState.STARTING ||
+            it.runtimeState == LspRuntimeState.RUNNING ||
+            it.runtimeState == LspRuntimeState.READY
     }
 
     val filteredConfigs = remember(configs, searchQuery, selectedFilter) {
@@ -140,6 +161,18 @@ fun LspManagerScreen(
                 },
                 title = { Text(strings.lspTitle) },
                 actions = {
+                    IconButton(
+                        onClick = { showProcessesDialog = true },
+                        modifier = Modifier.testTag("lsp_processes_btn")
+                    ) {
+                        Icon(Icons.Default.Memory, contentDescription = strings.lspProcessesBtn)
+                    }
+                    IconButton(
+                        onClick = { showLogsDialog = true },
+                        modifier = Modifier.testTag("lsp_logs_btn")
+                    ) {
+                        Icon(Icons.Default.Description, contentDescription = strings.lspLogsBtn)
+                    }
                     IconButton(
                         onClick = {
                             onRescan()
@@ -177,6 +210,7 @@ fun LspManagerScreen(
                         ) {
                             MarketplaceSummaryChip("$installedCount ${strings.lspInstalledCountBadge}")
                             MarketplaceSummaryChip("$enabledCount ${strings.lspEnabledCountBadge}")
+                            MarketplaceSummaryChip("${runningProcesses.size} ${strings.lspProcessesBtn}")
                             MarketplaceSummaryChip("${storageUsedBytes / 1024} KB")
                         }
                     }
@@ -241,8 +275,11 @@ fun LspManagerScreen(
                 }
             } else {
                 items(filteredConfigs, key = { it.languageId }) { cfg ->
+                    val session = sessionStatuses["$activeWorkspaceId::${cfg.languageId}"]
+                        ?: sessionStatuses.values.firstOrNull { it.languageId == cfg.languageId }
                     LspMarketplacePackageCard(
                         cfg = cfg,
+                        session = session,
                         installProgress = installingProgress[cfg.languageId],
                         isIndonesian = isIndonesian,
                         onInstall = {
@@ -265,11 +302,92 @@ fun LspManagerScreen(
                         },
                         onEnable = { onToggleServer(cfg.languageId, true) },
                         onDisable = { onToggleServer(cfg.languageId, false) },
+                        onRestart = {
+                            onRestartServer(cfg.languageId)
+                            scope.launch {
+                                snackbarHostState.showSnackbar("${strings.lspRestartBtn}: ${cfg.displayName}")
+                            }
+                        },
+                        onRepair = {
+                            onRepairServer(cfg.languageId)
+                            scope.launch {
+                                snackbarHostState.showSnackbar("${strings.lspRepairBtn}: ${cfg.displayName}")
+                            }
+                        },
                         onConfigure = { editingServer = cfg }
                     )
                 }
             }
         }
+    }
+
+    if (showProcessesDialog) {
+        AlertDialog(
+            onDismissRequest = { showProcessesDialog = false },
+            title = { Text("${strings.lspProcessesBtn} (${runningProcesses.size})") },
+            text = {
+                Column(
+                    modifier = Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (runningProcesses.isEmpty()) {
+                        Text(
+                            if (isIndonesian) "Belum ada proses LSP aktif di memori." else "No active LSP processes running.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    } else {
+                        runningProcesses.forEach { proc ->
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        "${proc.serverName} (${proc.languageId}) · ${proc.runtimeState.label}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        "PID=${proc.processId ?: "-"} · Handshake=${proc.handshakeVerified} · ${proc.serverCapabilitiesSummary}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = JetBrainsMono
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showProcessesDialog = false }) { Text(strings.close) } }
+        )
+    }
+
+    if (showLogsDialog) {
+        AlertDialog(
+            onDismissRequest = { showLogsDialog = false },
+            title = { Text(strings.lspLogsTitle) },
+            text = {
+                Column(
+                    modifier = Modifier.heightIn(max = 340.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (lspLogs.isEmpty()) {
+                        Text(strings.lspNoLogsMsg, style = MaterialTheme.typography.bodySmall)
+                    } else {
+                        lspLogs.takeLast(30).asReversed().forEach { log ->
+                            Text(
+                                "[${log.level}] (${log.languageId}) ${log.message}",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = JetBrainsMono,
+                                color = if (log.level == "ERROR") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showLogsDialog = false }) { Text(strings.close) } }
+        )
     }
 
     editingServer?.let { server ->
@@ -319,6 +437,7 @@ fun LspManagerScreen(
 @Composable
 private fun LspMarketplacePackageCard(
     cfg: LspServerConfig,
+    session: LspSessionStatus?,
     installProgress: Float?,
     isIndonesian: Boolean,
     onInstall: () -> Unit,
@@ -326,6 +445,8 @@ private fun LspMarketplacePackageCard(
     onUninstall: () -> Unit,
     onEnable: () -> Unit,
     onDisable: () -> Unit,
+    onRestart: () -> Unit,
+    onRepair: () -> Unit,
     onConfigure: () -> Unit
 ) {
     val strings = LocalAppStrings.current
@@ -333,6 +454,20 @@ private fun LspMarketplacePackageCard(
     val isInstalled = cfg.installStatus == LspInstallStatus.INSTALLED ||
         cfg.installStatus == LspInstallStatus.UPDATE_AVAILABLE
     val isInstalling = cfg.installStatus == LspInstallStatus.INSTALLING || installProgress != null
+
+    val effectiveState = when {
+        !isInstalled -> LspRuntimeState.NOT_INSTALLED
+        session != null -> session.runtimeState
+        cfg.isEnabled -> LspRuntimeState.ENABLED
+        else -> LspRuntimeState.STOPPED
+    }
+    val stateColor = when (effectiveState) {
+        LspRuntimeState.READY -> semanticColors.added
+        LspRuntimeState.RUNNING, LspRuntimeState.STARTING, LspRuntimeState.ENABLED -> MaterialTheme.colorScheme.primary
+        LspRuntimeState.ERROR -> semanticColors.deleted
+        LspRuntimeState.INSTALLED -> MaterialTheme.colorScheme.secondary
+        LspRuntimeState.STOPPED, LspRuntimeState.NOT_INSTALLED -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
 
     val compatLabel = when (cfg.compatibilityStatus) {
         LspCompatibilityStatus.FULLY_COMPATIBLE -> strings.lspCompatFull
@@ -348,7 +483,7 @@ private fun LspMarketplacePackageCard(
 
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        border = if (isInstalled && cfg.isEnabled) {
+        border = if (effectiveState == LspRuntimeState.READY || (isInstalled && cfg.isEnabled)) {
             BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
         } else {
             null
@@ -361,7 +496,6 @@ private fun LspMarketplacePackageCard(
             modifier = Modifier.fillMaxWidth().padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Header: Language Name + Server Name + Config icon
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -386,12 +520,25 @@ private fun LspMarketplacePackageCard(
                         )
                     }
                 }
-                IconButton(onClick = onConfigure) {
-                    Icon(Icons.Default.Settings, contentDescription = strings.lspConfigureBtn)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Surface(
+                        color = stateColor.copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(6.dp)
+                    ) {
+                        Text(
+                            text = effectiveState.label,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = stateColor,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                    IconButton(onClick = onConfigure) {
+                        Icon(Icons.Default.Settings, contentDescription = strings.lspConfigureBtn)
+                    }
                 }
             }
 
-            // 6 Required Metadata Fields clearly displayed
             Surface(
                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
                 shape = RoundedCornerShape(8.dp),
@@ -403,6 +550,14 @@ private fun LspMarketplacePackageCard(
                 ) {
                     MetadataRow(strings.lspLanguageNameLabel, cfg.languageName.ifBlank { cfg.languageId })
                     MetadataRow(strings.lspServerNameLabel, "${cfg.displayName} (v${cfg.latestVersion})")
+                    MetadataRow(
+                        strings.lspRuntimeStatusLabel,
+                        buildString {
+                            append(effectiveState.label)
+                            session?.processId?.let { append(" · pid=$it") }
+                            if (session?.handshakeVerified == true) append(" · JSON-RPC OK")
+                        }
+                    )
                     MetadataRow(strings.lspDownloadSizeLabel, "${cfg.downloadSizeMb} MB")
                     MetadataRow(strings.lspInstalledSizeLabel, "${cfg.installedSizeMb} MB")
                     MetadataRow(strings.lspRequiredRuntimeLabel, cfg.requiredRuntime)
@@ -447,7 +602,6 @@ private fun LspMarketplacePackageCard(
                 )
                 Text(strings.lspInstallingBtn, style = MaterialTheme.typography.labelSmall)
             } else {
-                // Action Buttons: Install / Update / Uninstall / Enable / Disable
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -472,6 +626,14 @@ private fun LspMarketplacePackageCard(
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(strings.lspDisableBtn)
                             }
+                            OutlinedButton(
+                                onClick = onRestart,
+                                modifier = Modifier.testTag("lsp_restart_btn_${cfg.languageId}")
+                            ) {
+                                Icon(Icons.Default.RestartAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(strings.lspRestartBtn)
+                            }
                         } else {
                             Button(
                                 onClick = onEnable,
@@ -490,6 +652,15 @@ private fun LspMarketplacePackageCard(
                             Icon(Icons.Default.SystemUpdate, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(strings.lspUpdateBtn)
+                        }
+
+                        OutlinedButton(
+                            onClick = onRepair,
+                            modifier = Modifier.testTag("lsp_repair_btn_${cfg.languageId}")
+                        ) {
+                            Icon(Icons.Default.Build, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(strings.lspRepairBtn)
                         }
 
                         OutlinedButton(

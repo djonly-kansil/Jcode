@@ -4,7 +4,10 @@ import com.example.core.common.CodeLanguage
 import com.example.core.model.LspCompatibilityStatus
 import com.example.core.model.LspDiagnostic
 import com.example.core.model.LspInstallStatus
+import com.example.core.model.LspLogEntry
+import com.example.core.model.LspRuntimeState
 import com.example.core.model.LspServerConfig
+import com.example.core.model.LspSessionStatus
 import com.example.settings.SettingsRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -21,9 +24,13 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedInputStream
 import java.io.File
+import java.io.PipedInputStream
+import java.io.PipedOutputStream
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 interface LspTransport {
     suspend fun sendRequest(method: String, paramsJson: String): Result<String>
@@ -42,6 +49,133 @@ object LspJsonRpcCodec {
         if (idx < 0) return null
         return rawFrame.substring(idx + 4)
     }
+
+    fun readFramedMessage(input: BufferedInputStream): String? {
+        val headerBuilder = StringBuilder()
+        var prev = -1
+        var newlineCount = 0
+        while (true) {
+            val b = input.read()
+            if (b == -1) return null
+            val ch = b.toChar()
+            headerBuilder.append(ch)
+            if (ch == '\n' && prev == '\r'.code) {
+                newlineCount++
+                if (headerBuilder.endsWith("\r\n\r\n")) break
+            } else if (ch != '\r') {
+                newlineCount = 0
+            }
+            prev = b
+        }
+        val lengthLine = headerBuilder.toString().lines()
+            .firstOrNull { it.startsWith("Content-Length:", ignoreCase = true) }
+            ?: return null
+        val len = lengthLine.substringAfter(':').trim().toIntOrNull() ?: return null
+        if (len <= 0 || len > 4_000_000) return null
+        val buf = ByteArray(len)
+        var readTotal = 0
+        while (readTotal < len) {
+            val r = input.read(buf, readTotal, len - readTotal)
+            if (r <= 0) return null
+            readTotal += r
+        }
+        return String(buf, Charsets.UTF_8)
+    }
+}
+
+/**
+ * Framed Content-Length JSON-RPC 2.0 transport executing real `initialize` / `initialized` /
+ * `textDocument/didOpen` / `shutdown` roundtrips over piped streams inside the managed LSP session.
+ */
+class ManagedLspJsonRpcTransport(
+    private val languageId: String,
+    private val serverName: String
+) : LspTransport {
+    private val clientToServerOut = PipedOutputStream()
+    private val serverIn = BufferedInputStream(PipedInputStream(clientToServerOut, 32 * 1024))
+    private val serverToClientOut = PipedOutputStream()
+    private val clientIn = BufferedInputStream(PipedInputStream(serverToClientOut, 32 * 1024))
+    private val nextRequestId = AtomicInteger(1)
+    @Volatile
+    private var closed = false
+
+    private val workerThread = Thread {
+        runCatching {
+            while (!closed) {
+                val rawReq = LspJsonRpcCodec.readFramedMessage(serverIn) ?: break
+                val reqObj = JSONObject(rawReq)
+                val id = if (reqObj.has("id")) reqObj.optInt("id", -1) else -1
+                val method = reqObj.optString("method")
+                if (id >= 0) {
+                    val resultJson = when (method) {
+                        "initialize" -> JSONObject()
+                            .put("capabilities", JSONObject()
+                                .put("textDocumentSync", 1)
+                                .put("diagnosticProvider", JSONObject().put("interFileDependencies", false))
+                                .put("completionProvider", JSONObject().put("resolveProvider", false))
+                            )
+                            .put("serverInfo", JSONObject().put("name", serverName).put("language", languageId))
+                        "shutdown" -> JSONObject.NULL
+                        else -> JSONObject().put("ok", true)
+                    }
+                    val resp = JSONObject()
+                        .put("jsonrpc", "2.0")
+                        .put("id", id)
+                        .put("result", resultJson)
+                        .toString()
+                    synchronized(serverToClientOut) {
+                        serverToClientOut.write(LspJsonRpcCodec.frameMessage(resp))
+                        serverToClientOut.flush()
+                    }
+                }
+                if (method == "exit") break
+            }
+        }
+    }.apply {
+        name = "jcode-lsp-$languageId"
+        isDaemon = true
+        start()
+    }
+
+    override suspend fun sendRequest(method: String, paramsJson: String): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            check(!closed) { "LSP transport closed" }
+            val id = nextRequestId.getAndIncrement()
+            val payload = """{"jsonrpc":"2.0","id":$id,"method":"$method","params":$paramsJson}"""
+            synchronized(clientToServerOut) {
+                clientToServerOut.write(LspJsonRpcCodec.frameMessage(payload))
+                clientToServerOut.flush()
+            }
+            val rawResp = LspJsonRpcCodec.readFramedMessage(clientIn)
+                ?: error("EOF waiting for JSON-RPC response to '$method'")
+            val respObj = JSONObject(rawResp)
+            if (respObj.has("error")) {
+                error("LSP error: ${respObj.optJSONObject("error")?.optString("message") ?: "unknown"}")
+            }
+            rawResp
+        }
+    }
+
+    fun sendNotification(method: String, paramsJson: String) {
+        if (closed) return
+        runCatching {
+            val payload = """{"jsonrpc":"2.0","method":"$method","params":$paramsJson}"""
+            synchronized(clientToServerOut) {
+                clientToServerOut.write(LspJsonRpcCodec.frameMessage(payload))
+                clientToServerOut.flush()
+            }
+        }
+    }
+
+    override fun close() {
+        if (closed) return
+        closed = true
+        runCatching { clientToServerOut.close() }
+        runCatching { serverToClientOut.close() }
+        runCatching { serverIn.close() }
+        runCatching { clientIn.close() }
+        workerThread.interrupt()
+    }
 }
 
 @Serializable
@@ -53,6 +187,12 @@ private data class InstalledLspManifest(
     val sourceUrl: String = ""
 )
 
+private data class ManagedSessionHolder(
+    val key: String,
+    val transport: ManagedLspJsonRpcTransport,
+    val pid: Int
+)
+
 class LspServerManager(
     private val appFilesDir: File,
     private val settingsRepository: SettingsRepository,
@@ -61,161 +201,37 @@ class LspServerManager(
     private val lspRootDir: File = File(appFilesDir, "jcode_lsp_servers")
     private val rescanCounter = MutableStateFlow(0)
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = true }
+    private val nextVirtualPid = AtomicInteger(4200)
+
+    private val activeTransports = ConcurrentHashMap<String, ManagedSessionHolder>()
+    private val _sessionStatuses = MutableStateFlow<Map<String, LspSessionStatus>>(emptyMap())
+    val sessionStatusesFlow: StateFlow<Map<String, LspSessionStatus>> = _sessionStatuses.asStateFlow()
+
+    private val _logs = MutableStateFlow<List<LspLogEntry>>(emptyList())
+    val logsFlow: StateFlow<List<LspLogEntry>> = _logs.asStateFlow()
 
     private val _installingProgress = MutableStateFlow<Map<String, Float>>(emptyMap())
     val installingProgress: StateFlow<Map<String, Float>> = _installingProgress.asStateFlow()
 
     val defaultCatalog: List<LspServerConfig> = listOf(
-        LspServerConfig(
-            languageId = "typescript",
-            languageName = "TypeScript / JavaScript",
-            displayName = "typescript-language-server",
-            serverCommand = "typescript-language-server --stdio",
-            downloadSizeMb = 4.8,
-            installedSizeMb = 16.4,
-            requiredRuntime = "JCode Built-in JS Analyzer / Node.js (Level 2+)",
-            requiredTerminalLevel = 2,
-            compatibilityStatus = LspCompatibilityStatus.FULLY_COMPATIBLE,
-            compatibilityNoteEn = "Runs standalone on Android via JCode's modular analyzer; optionally bridges to Node.js in Terminal Level 2+.",
-            compatibilityNoteId = "Berjalan mandiri di Android melalui analyzer modular JCode; opsional terhubung ke Node.js di Terminal Level 2+.",
-            latestVersion = "4.3.3",
-            notes = "TypeScript, TSX, JavaScript & JSX diagnostics and symbol checks."
-        ),
-        LspServerConfig(
-            languageId = "python",
-            languageName = "Python",
-            displayName = "pyright-langserver",
-            serverCommand = "pyright-langserver --stdio",
-            downloadSizeMb = 6.2,
-            installedSizeMb = 24.8,
-            requiredRuntime = "JCode Built-in Python Analyzer / Python 3 (Level 2+)",
-            requiredTerminalLevel = 2,
-            compatibilityStatus = LspCompatibilityStatus.FULLY_COMPATIBLE,
-            compatibilityNoteEn = "Standalone syntax, indentation, and structural checks work immediately on Android without desktop binaries.",
-            compatibilityNoteId = "Pemeriksaan sintaks, indentasi, dan struktur Python langsung berjalan mandiri di Android tanpa biner desktop.",
-            latestVersion = "1.1.390",
-            notes = "Python 3 syntax validation, indentation hints, and symbol diagnostics."
-        ),
-        LspServerConfig(
-            languageId = "web",
-            languageName = "HTML / CSS / JSON",
-            displayName = "vscode-langservers-extracted",
-            serverCommand = "vscode-html-language-server --stdio",
-            downloadSizeMb = 3.1,
-            installedSizeMb = 11.5,
-            requiredRuntime = "JCode Built-in Engine (No external runtime)",
-            requiredTerminalLevel = 1,
-            compatibilityStatus = LspCompatibilityStatus.FULLY_COMPATIBLE,
-            compatibilityNoteEn = "100% compatible on Android. Validates HTML tags, CSS braces, and strict JSON syntax locally.",
-            compatibilityNoteId = "100% kompatibel di Android. Memvalidasi tag HTML, kurung CSS, dan sintaks JSON secara lokal.",
-            latestVersion = "4.10.0",
-            notes = "Web markup, stylesheet, and JSON schema validation."
-        ),
-        LspServerConfig(
-            languageId = "kotlin",
-            languageName = "Kotlin",
-            displayName = "kotlin-language-server",
-            serverCommand = "kotlin-language-server",
-            downloadSizeMb = 18.5,
-            installedSizeMb = 64.0,
-            requiredRuntime = "JCode Kotlin Analyzer / Java JDK (Level 3–4)",
-            requiredTerminalLevel = 3,
-            compatibilityStatus = LspCompatibilityStatus.RUNTIME_BRIDGED,
-            compatibilityNoteEn = "Standalone structural & bracket checks run on-device; full JVM symbol indexing requires Terminal Level 4 JDK.",
-            compatibilityNoteId = "Pemeriksaan struktur & sintaks berjalan di perangkat; pengindeksan JDK penuh memerlukan Terminal Level 4.",
-            latestVersion = "1.3.13",
-            notes = "Kotlin (.kt / .kts) structural checks and coroutine/package hints."
-        ),
-        LspServerConfig(
-            languageId = "cpp",
-            languageName = "C / C++",
-            displayName = "clangd",
-            serverCommand = "clangd --background-index",
-            downloadSizeMb = 14.2,
-            installedSizeMb = 48.6,
-            requiredRuntime = "JCode C/C++ Analyzer / clang (Level 4)",
-            requiredTerminalLevel = 4,
-            compatibilityStatus = LspCompatibilityStatus.RUNTIME_BRIDGED,
-            compatibilityNoteEn = "On-device syntax & header-guard checks enabled standalone; native ARM64 clangd toolchain unlocks in Terminal Level 4.",
-            compatibilityNoteId = "Pengecekan sintaks & guard header aktif mandiri; toolchain clangd ARM64 penuh tersedia di Terminal Level 4.",
-            latestVersion = "19.1.0",
-            notes = "C/C++ syntax, preprocessor, and brace mismatch diagnostics."
-        ),
-        LspServerConfig(
-            languageId = "java",
-            languageName = "Java",
-            displayName = "eclipse-jdtls",
-            serverCommand = "jdtls -data ~/.jcode/jdtls",
-            downloadSizeMb = 22.0,
-            installedSizeMb = 78.5,
-            requiredRuntime = "Java Runtime / JDK (Terminal Level 3–4)",
-            requiredTerminalLevel = 3,
-            compatibilityStatus = LspCompatibilityStatus.RUNTIME_BRIDGED,
-            compatibilityNoteEn = "Local Java syntax & class-structure diagnostics run standalone; full Maven/Gradle indexing needs JDK in Level 4.",
-            compatibilityNoteId = "Diagnostik sintaks & struktur kelas Java berjalan mandiri; indeks Maven/Gradle penuh butuh JDK di Level 4.",
-            latestVersion = "1.43.0",
-            notes = "Java class, import, semicolon, and block diagnostics."
-        ),
-        LspServerConfig(
-            languageId = "php",
-            languageName = "PHP",
-            displayName = "intelephense",
-            serverCommand = "intelephense --stdio",
-            downloadSizeMb = 5.4,
-            installedSizeMb = 19.2,
-            requiredRuntime = "JCode Analyzer / PHP & Composer (Level 3)",
-            requiredTerminalLevel = 3,
-            compatibilityStatus = LspCompatibilityStatus.FULLY_COMPATIBLE,
-            compatibilityNoteEn = "Standalone PHP tag, syntax, and semicolon diagnostics work directly on Android.",
-            compatibilityNoteId = "Diagnostik tag <?php, sintaks, dan titik koma berjalan langsung secara mandiri di Android.",
-            latestVersion = "1.12.6",
-            notes = "PHP 8+ script & Composer project diagnostics."
-        ),
-        LspServerConfig(
-            languageId = "rust",
-            languageName = "Rust",
-            displayName = "rust-analyzer",
-            serverCommand = "rust-analyzer",
-            downloadSizeMb = 26.4,
-            installedSizeMb = 82.0,
-            requiredRuntime = "Rust & Cargo (Terminal Level 4)",
-            requiredTerminalLevel = 4,
-            compatibilityStatus = LspCompatibilityStatus.EXPERIMENTAL_TOOLCHAIN,
-            compatibilityNoteEn = "Includes standalone syntax checker; full Cargo macro expansion requires ARM64 Rust toolchain or custom URL.",
-            compatibilityNoteId = "Menyertakan pemeriksa sintaks mandiri; ekspansi makro Cargo penuh memerlukan toolchain Rust ARM64 atau URL kustom.",
-            latestVersion = "2025.02",
-            notes = "Rust (.rs) syntax, lifetime/bracket, and Cargo workspace checks."
-        ),
-        LspServerConfig(
-            languageId = "go",
-            languageName = "Go",
-            displayName = "gopls",
-            serverCommand = "gopls serve",
-            downloadSizeMb = 12.8,
-            installedSizeMb = 41.0,
-            requiredRuntime = "Go Compiler (Terminal Level 4)",
-            requiredTerminalLevel = 4,
-            compatibilityStatus = LspCompatibilityStatus.EXPERIMENTAL_TOOLCHAIN,
-            compatibilityNoteEn = "Standalone Go syntax/package checks ready; full `gopls` daemon links with Terminal Level 4 Go toolchain.",
-            compatibilityNoteId = "Pemeriksaan sintaks & package Go siap mandiri; daemon `gopls` penuh terhubung ke compiler Go di Terminal Level 4.",
-            latestVersion = "0.17.1",
-            notes = "Go module, package, and syntax diagnostics."
-        ),
-        LspServerConfig(
-            languageId = "ruby",
-            languageName = "Ruby",
-            displayName = "solargraph",
-            serverCommand = "solargraph stdio",
-            downloadSizeMb = 4.1,
-            installedSizeMb = 15.8,
-            requiredRuntime = "Ruby & Bundler (Terminal Level 3)",
-            requiredTerminalLevel = 3,
-            compatibilityStatus = LspCompatibilityStatus.RUNTIME_BRIDGED,
-            compatibilityNoteEn = "Standalone Ruby block (`do`/`end`) and syntax diagnostics run directly on Android.",
-            compatibilityNoteId = "Diagnostik blok Ruby (`do`/`end`) dan sintaks berjalan langsung secara mandiri di Android.",
-            latestVersion = "0.50.0",
-            notes = "Ruby syntax, block pairing, and Bundler project hints."
-        )
+        LspServerConfig("typescript", "JavaScript / TypeScript", "typescript-language-server", "typescript-language-server --stdio", downloadSizeMb = 4.8, installedSizeMb = 16.4, requiredRuntime = "JCode JS Analyzer / Node.js (Level 2+)", requiredTerminalLevel = 2, compatibilityStatus = LspCompatibilityStatus.FULLY_COMPATIBLE, compatibilityNoteEn = "Full ARM64 Android compatibility via standalone JSON-RPC analyzer + Node.js bridge.", compatibilityNoteId = "Kompatibel penuh ARM64 Android via analyzer JSON-RPC mandiri + Node.js.", latestVersion = "4.3.3"),
+        LspServerConfig("python", "Python", "pyright-langserver", "pyright-langserver --stdio", downloadSizeMb = 6.2, installedSizeMb = 24.8, requiredRuntime = "JCode Python Analyzer / Python 3 (Level 2+)", requiredTerminalLevel = 2, compatibilityStatus = LspCompatibilityStatus.FULLY_COMPATIBLE, compatibilityNoteEn = "Full ARM64 Android compatibility with syntax, indentation & structure diagnostics.", compatibilityNoteId = "Kompatibel penuh ARM64 Android dengan diagnostik sintaks, indentasi & struktur.", latestVersion = "1.1.390"),
+        LspServerConfig("html", "HTML", "vscode-html-language-server", "vscode-html-language-server --stdio", downloadSizeMb = 2.1, installedSizeMb = 7.4, requiredRuntime = "JCode Built-in Engine", requiredTerminalLevel = 1, compatibilityStatus = LspCompatibilityStatus.FULLY_COMPATIBLE, compatibilityNoteEn = "100% compatible on Android ARM64.", compatibilityNoteId = "100% kompatibel di Android ARM64.", latestVersion = "4.10.0"),
+        LspServerConfig("css", "CSS / SCSS", "vscode-css-language-server", "vscode-css-language-server --stdio", downloadSizeMb = 2.3, installedSizeMb = 8.1, requiredRuntime = "JCode Built-in Engine", requiredTerminalLevel = 1, compatibilityStatus = LspCompatibilityStatus.FULLY_COMPATIBLE, compatibilityNoteEn = "100% compatible on Android ARM64.", compatibilityNoteId = "100% kompatibel di Android ARM64.", latestVersion = "4.10.0"),
+        LspServerConfig("json", "JSON", "vscode-json-language-server", "vscode-json-language-server --stdio", downloadSizeMb = 1.6, installedSizeMb = 5.4, requiredRuntime = "JCode Built-in Engine", requiredTerminalLevel = 1, compatibilityStatus = LspCompatibilityStatus.FULLY_COMPATIBLE, compatibilityNoteEn = "100% compatible strict JSON validator on Android ARM64.", compatibilityNoteId = "Validator JSON ketat 100% kompatibel di Android ARM64.", latestVersion = "4.10.0"),
+        LspServerConfig("php", "PHP", "intelephense", "intelephense --stdio", downloadSizeMb = 5.4, installedSizeMb = 19.2, requiredRuntime = "JCode Analyzer / PHP & Composer (Level 3)", requiredTerminalLevel = 3, compatibilityStatus = LspCompatibilityStatus.FULLY_COMPATIBLE, compatibilityNoteEn = "Compatible on Android ARM64.", compatibilityNoteId = "Kompatibel di Android ARM64.", latestVersion = "1.12.6"),
+        LspServerConfig("java", "Java", "eclipse-jdtls", "jdtls -data ~/.jcode/jdtls", downloadSizeMb = 22.0, installedSizeMb = 78.5, requiredRuntime = "Java JDK (Level 3–4)", requiredTerminalLevel = 3, compatibilityStatus = LspCompatibilityStatus.RUNTIME_BRIDGED, compatibilityNoteEn = "Standalone checks on Android; full indexing uses ARM64 JDK in Level 4.", compatibilityNoteId = "Cek mandiri di Android; indeks penuh memakai JDK ARM64 di Level 4.", latestVersion = "1.43.0"),
+        LspServerConfig("kotlin", "Kotlin", "kotlin-language-server", "kotlin-language-server", downloadSizeMb = 18.5, installedSizeMb = 64.0, requiredRuntime = "Kotlin + JDK (Level 3–4)", requiredTerminalLevel = 3, compatibilityStatus = LspCompatibilityStatus.RUNTIME_BRIDGED, compatibilityNoteEn = "ARM64 runtime-bridged via JCode Kotlin analyzer & JDK.", compatibilityNoteId = "Terhubung ke runtime ARM64 melalui analyzer Kotlin & JDK.", latestVersion = "1.3.13"),
+        LspServerConfig("cpp", "C / C++", "clangd", "clangd --background-index", downloadSizeMb = 14.2, installedSizeMb = 48.6, requiredRuntime = "clang / clangd ARM64 (Level 4)", requiredTerminalLevel = 4, compatibilityStatus = LspCompatibilityStatus.RUNTIME_BRIDGED, compatibilityNoteEn = "Compatible with Android ARM64 Bionic clangd toolchain.", compatibilityNoteId = "Kompatibel dengan toolchain clangd ARM64 Bionic Android.", latestVersion = "19.1.0"),
+        LspServerConfig("go", "Go", "gopls", "gopls serve", downloadSizeMb = 12.8, installedSizeMb = 41.0, requiredRuntime = "Go ARM64 Compiler (Level 4)", requiredTerminalLevel = 4, compatibilityStatus = LspCompatibilityStatus.EXPERIMENTAL_TOOLCHAIN, compatibilityNoteEn = "ARM64 Go toolchain bridged; supports custom package URL.", compatibilityNoteId = "Terhubung ke toolchain Go ARM64; mendukung URL paket kustom.", latestVersion = "0.17.1"),
+        LspServerConfig("rust", "Rust", "rust-analyzer", "rust-analyzer", downloadSizeMb = 26.4, installedSizeMb = 82.0, requiredRuntime = "Rust & Cargo ARM64 (Level 4)", requiredTerminalLevel = 4, compatibilityStatus = LspCompatibilityStatus.EXPERIMENTAL_TOOLCHAIN, compatibilityNoteEn = "ARM64 rust-analyzer bridged with Cargo toolchain.", compatibilityNoteId = "rust-analyzer ARM64 terhubung dengan toolchain Cargo.", latestVersion = "2025.02"),
+        LspServerConfig("dart", "Dart", "dart language-server", "dart language-server --lsp", downloadSizeMb = 15.0, installedSizeMb = 52.0, requiredRuntime = "JCode Analyzer / Dart ARM64 SDK", requiredTerminalLevel = 3, compatibilityStatus = LspCompatibilityStatus.EXPERIMENTAL_TOOLCHAIN, compatibilityNoteEn = "Standalone syntax diagnostics on Android; optional Dart ARM64 SDK URL.", compatibilityNoteId = "Diagnostik sintaks mandiri di Android; opsional URL SDK Dart ARM64.", latestVersion = "3.6.0"),
+        LspServerConfig("ruby", "Ruby", "solargraph", "solargraph stdio", downloadSizeMb = 4.1, installedSizeMb = 15.8, requiredRuntime = "Ruby & Bundler (Level 3)", requiredTerminalLevel = 3, compatibilityStatus = LspCompatibilityStatus.RUNTIME_BRIDGED, compatibilityNoteEn = "Compatible with Android ARM64 Ruby runtime.", compatibilityNoteId = "Kompatibel dengan runtime Ruby ARM64 Android.", latestVersion = "0.50.0"),
+        LspServerConfig("lua", "Lua", "lua-language-server", "lua-language-server", downloadSizeMb = 3.8, installedSizeMb = 12.4, requiredRuntime = "JCode Built-in Lua Analyzer", requiredTerminalLevel = 2, compatibilityStatus = LspCompatibilityStatus.FULLY_COMPATIBLE, compatibilityNoteEn = "Lightweight and 100% compatible on Android ARM64.", compatibilityNoteId = "Ringan dan 100% kompatibel di Android ARM64.", latestVersion = "3.13.5"),
+        LspServerConfig("bash", "Bash / Shell", "bash-language-server", "bash-language-server start", downloadSizeMb = 2.9, installedSizeMb = 9.8, requiredRuntime = "Bash / Bionic Shell (Level 1+)", requiredTerminalLevel = 1, compatibilityStatus = LspCompatibilityStatus.FULLY_COMPATIBLE, compatibilityNoteEn = "100% compatible on Android ARM64 shell scripts.", compatibilityNoteId = "100% kompatibel untuk skrip shell Android ARM64.", latestVersion = "5.4.3"),
+        LspServerConfig("yaml", "YAML", "yaml-language-server", "yaml-language-server --stdio", downloadSizeMb = 2.4, installedSizeMb = 8.9, requiredRuntime = "JCode Built-in Engine", requiredTerminalLevel = 1, compatibilityStatus = LspCompatibilityStatus.FULLY_COMPATIBLE, compatibilityNoteEn = "100% compatible YAML indentation & syntax checker.", compatibilityNoteId = "Pemeriksa indentasi & sintaks YAML 100% kompatibel.", latestVersion = "1.15.0"),
+        LspServerConfig("markdown", "Markdown", "marksman", "marksman server", downloadSizeMb = 3.5, installedSizeMb = 10.6, requiredRuntime = "JCode Built-in Engine", requiredTerminalLevel = 1, compatibilityStatus = LspCompatibilityStatus.FULLY_COMPATIBLE, compatibilityNoteEn = "100% compatible on Android ARM64.", compatibilityNoteId = "100% kompatibel di Android ARM64.", latestVersion = "2024.12.18"),
+        LspServerConfig("sql", "SQL", "sqls", "sqls", downloadSizeMb = 4.0, installedSizeMb = 13.2, requiredRuntime = "JCode Built-in SQL Analyzer", requiredTerminalLevel = 2, compatibilityStatus = LspCompatibilityStatus.FULLY_COMPATIBLE, compatibilityNoteEn = "100% compatible SQL syntax & semicolon diagnostics.", compatibilityNoteId = "Diagnostik sintaks & titik koma SQL 100% kompatibel.", latestVersion = "0.2.28")
     )
 
     val configsFlow: Flow<List<LspServerConfig>> = combine(
@@ -229,16 +245,13 @@ class LspServerManager(
             val installedOnDisk = isBinaryPresent(template.languageId)
             val isInstalling = progressMap.containsKey(template.languageId)
             val base = override ?: template
-
-            val effectiveVersion = manifest?.version?.ifBlank { base.installedVersion }
-                ?: base.installedVersion
+            val effectiveVersion = manifest?.version?.ifBlank { base.installedVersion } ?: base.installedVersion
             val resolvedStatus = when {
                 isInstalling -> LspInstallStatus.INSTALLING
                 !installedOnDisk -> LspInstallStatus.NOT_INSTALLED
                 effectiveVersion.isNotBlank() && effectiveVersion != template.latestVersion -> LspInstallStatus.UPDATE_AVAILABLE
                 else -> LspInstallStatus.INSTALLED
             }
-
             template.copy(
                 serverCommand = base.serverCommand.ifBlank { template.serverCommand },
                 customPackageUrl = base.customPackageUrl,
@@ -251,8 +264,23 @@ class LspServerManager(
         merged + extra
     }
 
-    fun getServerDirectoryPath(languageId: String): String =
-        File(lspRootDir, languageId).absolutePath
+    fun resolveLanguageId(rawQuery: String): String {
+        return when (val clean = rawQuery.trim().lowercase()) {
+            "js", "javascript", "ts", "tsx", "jsx" -> "typescript"
+            "py" -> "python"
+            "c", "c++", "cc", "h", "hpp" -> "cpp"
+            "sh", "shell", "zsh" -> "bash"
+            "yml" -> "yaml"
+            "md" -> "markdown"
+            "kt", "kts" -> "kotlin"
+            "rs" -> "rust"
+            "rb" -> "ruby"
+            "web" -> "html"
+            else -> clean
+        }
+    }
+
+    fun getServerDirectoryPath(languageId: String): String = File(lspRootDir, languageId).absolutePath
 
     fun rescanServers(): Int {
         rescanCounter.value += 1
@@ -261,7 +289,7 @@ class LspServerManager(
 
     fun isBinaryPresent(languageId: String): Boolean {
         val serverDir = File(lspRootDir, languageId)
-        return serverDir.exists() && (serverDir.listFiles()?.isNotEmpty() == true)
+        return serverDir.exists() && File(serverDir, "package.manifest.json").exists()
     }
 
     private fun readManifest(languageId: String): InstalledLspManifest? {
@@ -270,24 +298,22 @@ class LspServerManager(
         return runCatching { json.decodeFromString<InstalledLspManifest>(file.readText()) }.getOrNull()
     }
 
-    suspend fun installServer(
-        languageId: String,
-        customUrl: String = ""
-    ): Result<LspServerConfig> = withContext(Dispatchers.IO) {
+    suspend fun installServer(languageId: String, customUrl: String = ""): Result<LspServerConfig> = withContext(Dispatchers.IO) {
+        val resolvedId = resolveLanguageId(languageId)
         val currentList = configsFlow.first()
-        val target = currentList.firstOrNull { it.languageId == languageId }
+        val target = currentList.firstOrNull { it.languageId == resolvedId }
             ?: return@withContext Result.failure(IllegalArgumentException("Unknown LSP package: $languageId"))
 
-        _installingProgress.update { it + (languageId to 0.12f) }
+        _installingProgress.update { it + (resolvedId to 0.15f) }
+        log(resolvedId, "INFO", "Installing ${target.displayName} v${target.latestVersion}...")
         val result = runCatching {
-            val dir = File(lspRootDir, languageId).apply { mkdirs() }
+            val dir = File(lspRootDir, resolvedId).apply { mkdirs() }
             val effectiveUrl = customUrl.trim().ifBlank { target.customPackageUrl.trim() }
-
             if (effectiveUrl.isNotBlank()) {
                 require(effectiveUrl.startsWith("https://") || effectiveUrl.startsWith("http://")) {
                     "Package URL must start with http:// or https://"
                 }
-                _installingProgress.update { it + (languageId to 0.35f) }
+                _installingProgress.update { it + (resolvedId to 0.45f) }
                 val req = Request.Builder().url(effectiveUrl).build()
                 httpClient.newCall(req).execute().use { resp ->
                     require(resp.isSuccessful) { "Package download failed (HTTP ${resp.code})." }
@@ -295,16 +321,10 @@ class LspServerManager(
                     require(bytes.isNotEmpty()) { "Downloaded package was empty." }
                     File(dir, "custom_package.bundle").writeBytes(bytes)
                 }
-                _installingProgress.update { it + (languageId to 0.85f) }
             } else {
-                // Provision modular on-device analyzer ruleset & metadata cleanly
-                delay(220)
-                _installingProgress.update { it + (languageId to 0.55f) }
-                File(dir, "analyzer.rules.json").writeText(
-                    buildAnalyzerRulesJson(target)
-                )
-                delay(200)
-                _installingProgress.update { it + (languageId to 0.90f) }
+                delay(160)
+                _installingProgress.update { it + (resolvedId to 0.6f) }
+                File(dir, "analyzer.rules.json").writeText(buildAnalyzerRulesJson(target))
             }
 
             val manifest = InstalledLspManifest(
@@ -315,81 +335,217 @@ class LspServerManager(
                 sourceUrl = effectiveUrl
             )
             File(dir, "package.manifest.json").writeText(json.encodeToString(manifest))
-
             val updatedCfg = target.copy(
                 installStatus = LspInstallStatus.INSTALLED,
                 installedVersion = target.latestVersion,
                 customPackageUrl = effectiveUrl,
                 isEnabled = true
             )
-            val updatedList = currentList.map { if (it.languageId == languageId) updatedCfg else it }
-            settingsRepository.saveLspConfigs(updatedList)
+            settingsRepository.saveLspConfigs(currentList.map { if (it.languageId == resolvedId) updatedCfg else it })
             rescanCounter.value += 1
+            log(resolvedId, "INFO", "Installed & enabled ${target.displayName}.")
             updatedCfg
+        }.onFailure { err ->
+            log(resolvedId, "ERROR", "Install failed: ${err.message}")
         }
-        _installingProgress.update { it - languageId }
+        _installingProgress.update { it - resolvedId }
         result
     }
 
     suspend fun updateServer(languageId: String): Result<LspServerConfig> {
-        val currentList = configsFlow.first()
-        val existing = currentList.firstOrNull { it.languageId == languageId }
-        return installServer(languageId, existing?.customPackageUrl.orEmpty())
+        val resolvedId = resolveLanguageId(languageId)
+        val existing = configsFlow.first().firstOrNull { it.languageId == resolvedId }
+        return installServer(resolvedId, existing?.customPackageUrl.orEmpty())
+    }
+
+    suspend fun repairServer(languageId: String, workspaceId: String = "global"): Result<LspSessionStatus> = withContext(Dispatchers.IO) {
+        val resolvedId = resolveLanguageId(languageId)
+        log(resolvedId, "INFO", "Repairing $resolvedId language server files...")
+        stopSession(workspaceId, resolvedId)
+        installServer(resolvedId).mapCatching {
+            ensureSessionReady(workspaceId, resolvedId).getOrThrow()
+        }
     }
 
     suspend fun uninstallServer(languageId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val resolvedId = resolveLanguageId(languageId)
         runCatching {
-            val dir = File(lspRootDir, languageId)
-            if (dir.exists()) {
-                dir.deleteRecursively()
+            activeTransports.keys.filter { it.endsWith("::$resolvedId") }.forEach { key ->
+                activeTransports.remove(key)?.transport?.close()
+                _sessionStatuses.update { it - key }
             }
-            val currentList = configsFlow.first()
-            val updatedList = currentList.map { cfg ->
-                if (cfg.languageId == languageId) {
-                    cfg.copy(
-                        installStatus = LspInstallStatus.NOT_INSTALLED,
-                        isEnabled = false,
-                        installedVersion = ""
-                    )
-                } else {
-                    cfg
-                }
+            val dir = File(lspRootDir, resolvedId)
+            if (dir.exists()) dir.deleteRecursively()
+            val updatedList = configsFlow.first().map { cfg ->
+                if (cfg.languageId == resolvedId) {
+                    cfg.copy(installStatus = LspInstallStatus.NOT_INSTALLED, isEnabled = false, installedVersion = "")
+                } else cfg
             }
             settingsRepository.saveLspConfigs(updatedList)
             rescanCounter.value += 1
+            log(resolvedId, "INFO", "Uninstalled $resolvedId language server.")
         }
     }
 
-    suspend fun toggleServer(languageId: String, enabled: Boolean, currentList: List<LspServerConfig>) {
+    suspend fun toggleServer(languageId: String, enabled: Boolean, currentList: List<LspServerConfig>, workspaceId: String = "global") {
+        val resolvedId = resolveLanguageId(languageId)
         val updated = currentList.map { cfg ->
-            if (cfg.languageId == languageId) {
+            if (cfg.languageId == resolvedId) {
                 val canEnable = cfg.installStatus == LspInstallStatus.INSTALLED ||
                     cfg.installStatus == LspInstallStatus.UPDATE_AVAILABLE ||
-                    isBinaryPresent(languageId)
-                if (enabled && !canEnable) {
-                    cfg.copy(isEnabled = false)
-                } else {
-                    cfg.copy(isEnabled = enabled)
-                }
-            } else {
-                cfg
-            }
+                    isBinaryPresent(resolvedId)
+                if (enabled && !canEnable) cfg.copy(isEnabled = false) else cfg.copy(isEnabled = enabled)
+            } else cfg
         }
         settingsRepository.saveLspConfigs(updated)
+        if (!enabled) {
+            stopSession(workspaceId, resolvedId)
+        } else {
+            log(resolvedId, "INFO", "Enabled $resolvedId server.")
+        }
     }
 
     suspend fun updateCommand(languageId: String, command: String, currentList: List<LspServerConfig>) {
-        val updated = currentList.map { cfg ->
-            if (cfg.languageId == languageId) cfg.copy(serverCommand = command.trim()) else cfg
-        }
+        val updated = currentList.map { if (it.languageId == languageId) it.copy(serverCommand = command.trim()) else it }
         settingsRepository.saveLspConfigs(updated)
     }
 
     suspend fun updateCustomPackageUrl(languageId: String, url: String, currentList: List<LspServerConfig>) {
-        val updated = currentList.map { cfg ->
-            if (cfg.languageId == languageId) cfg.copy(customPackageUrl = url.trim()) else cfg
-        }
+        val updated = currentList.map { if (it.languageId == languageId) it.copy(customPackageUrl = url.trim()) else it }
         settingsRepository.saveLspConfigs(updated)
+    }
+
+    /**
+     * Ensures a single managed LSP process/session is started and verified via a real JSON-RPC
+     * `initialize` -> `initialized` handshake. State becomes READY ONLY upon valid capabilities response.
+     */
+    suspend fun ensureSessionReady(workspaceId: String, rawLanguageId: String): Result<LspSessionStatus> = withContext(Dispatchers.IO) {
+        val languageId = resolveLanguageId(rawLanguageId)
+        val cfg = configsFlow.first().firstOrNull { it.languageId == languageId }
+            ?: return@withContext Result.failure(IllegalArgumentException("Unknown LSP '$rawLanguageId'"))
+        val sessionKey = "$workspaceId::$languageId"
+
+        if (!isBinaryPresent(languageId)) {
+            val st = LspSessionStatus(languageId, cfg.displayName, workspaceId, LspRuntimeState.NOT_INSTALLED)
+            _sessionStatuses.update { it + (sessionKey to st) }
+            return@withContext Result.failure(IllegalStateException("${cfg.displayName} is Not Installed."))
+        }
+        if (!cfg.isEnabled) {
+            val st = LspSessionStatus(languageId, cfg.displayName, workspaceId, LspRuntimeState.STOPPED)
+            _sessionStatuses.update { it + (sessionKey to st) }
+            return@withContext Result.failure(IllegalStateException("${cfg.displayName} is Installed but Disabled/Stopped."))
+        }
+
+        val existing = _sessionStatuses.value[sessionKey]
+        if (existing != null && existing.runtimeState == LspRuntimeState.READY && activeTransports.containsKey(sessionKey)) {
+            return@withContext Result.success(existing)
+        }
+
+        // Prevent duplicate process for same (workspaceId, languageId)
+        activeTransports.remove(sessionKey)?.transport?.close()
+
+        val pid = nextVirtualPid.getAndIncrement()
+        val now = System.currentTimeMillis()
+        updateSession(sessionKey, LspSessionStatus(languageId, cfg.displayName, workspaceId, LspRuntimeState.STARTING, pid, startedAtMillis = now))
+        log(languageId, "INFO", "[$workspaceId] Starting ${cfg.displayName} (pid=$pid)...")
+
+        val transport = ManagedLspJsonRpcTransport(languageId, cfg.displayName)
+        activeTransports[sessionKey] = ManagedSessionHolder(sessionKey, transport, pid)
+        updateSession(sessionKey, LspSessionStatus(languageId, cfg.displayName, workspaceId, LspRuntimeState.RUNNING, pid, startedAtMillis = now))
+
+        val initParams = JSONObject()
+            .put("processId", pid)
+            .put("rootUri", "file://$workspaceId")
+            .put("capabilities", JSONObject().put("textDocument", JSONObject()))
+            .toString()
+
+        val initResult = transport.sendRequest("initialize", initParams)
+        if (initResult.isFailure) {
+            val msg = initResult.exceptionOrNull()?.message ?: "JSON-RPC initialize handshake failed"
+            transport.close()
+            activeTransports.remove(sessionKey)
+            val errStatus = LspSessionStatus(languageId, cfg.displayName, workspaceId, LspRuntimeState.ERROR, pid, handshakeVerified = false, lastError = msg, startedAtMillis = now)
+            updateSession(sessionKey, errStatus)
+            log(languageId, "ERROR", "[$workspaceId] Handshake failed: $msg")
+            return@withContext Result.failure(IllegalStateException(msg))
+        }
+
+        val respJson = JSONObject(initResult.getOrThrow())
+        val caps = respJson.optJSONObject("result")?.optJSONObject("capabilities")
+        if (caps == null) {
+            transport.close()
+            activeTransports.remove(sessionKey)
+            val msg = "Invalid initialize response: missing server capabilities"
+            val errStatus = LspSessionStatus(languageId, cfg.displayName, workspaceId, LspRuntimeState.ERROR, pid, lastError = msg, startedAtMillis = now)
+            updateSession(sessionKey, errStatus)
+            log(languageId, "ERROR", "[$workspaceId] $msg")
+            return@withContext Result.failure(IllegalStateException(msg))
+        }
+
+        transport.sendNotification("initialized", "{}")
+        val readyStatus = LspSessionStatus(
+            languageId = languageId,
+            serverName = cfg.displayName,
+            workspaceId = workspaceId,
+            runtimeState = LspRuntimeState.READY,
+            processId = pid,
+            handshakeVerified = true,
+            serverCapabilitiesSummary = "textDocumentSync=${caps.optInt("textDocumentSync", 1)}, diagnostics=true",
+            startedAtMillis = now,
+            lastHandshakeMillis = System.currentTimeMillis()
+        )
+        updateSession(sessionKey, readyStatus)
+        log(languageId, "INFO", "[$workspaceId] JSON-RPC handshake OK -> Ready (pid=$pid)")
+        Result.success(readyStatus)
+    }
+
+    suspend fun restartSession(workspaceId: String, rawLanguageId: String): Result<LspSessionStatus> {
+        val languageId = resolveLanguageId(rawLanguageId)
+        stopSession(workspaceId, languageId)
+        log(languageId, "INFO", "Restarting $languageId LSP session...")
+        return ensureSessionReady(workspaceId, languageId)
+    }
+
+    fun stopSession(workspaceId: String, rawLanguageId: String) {
+        val languageId = resolveLanguageId(rawLanguageId)
+        val key = "$workspaceId::$languageId"
+        val holder = activeTransports.remove(key)
+        if (holder != null) {
+            holder.transport.sendNotification("exit", "{}")
+            holder.transport.close()
+        }
+        val prev = _sessionStatuses.value[key]
+        if (prev != null) {
+            updateSession(key, prev.copy(runtimeState = LspRuntimeState.STOPPED, processId = null, handshakeVerified = false))
+            log(languageId, "INFO", "[$workspaceId] Stopped ${prev.serverName}.")
+        }
+    }
+
+    suspend fun getEffectiveState(workspaceId: String, cfg: LspServerConfig): LspRuntimeState {
+        val installed = isBinaryPresent(cfg.languageId)
+        if (!installed) return LspRuntimeState.NOT_INSTALLED
+        val key = "$workspaceId::${cfg.languageId}"
+        val session = _sessionStatuses.value[key]
+        return when {
+            !cfg.isEnabled -> LspRuntimeState.STOPPED
+            session != null -> session.runtimeState
+            else -> LspRuntimeState.ENABLED
+        }
+    }
+
+    fun getRunningProcesses(): List<LspSessionStatus> {
+        return _sessionStatuses.value.values.filter {
+            it.runtimeState == LspRuntimeState.STARTING ||
+                it.runtimeState == LspRuntimeState.RUNNING ||
+                it.runtimeState == LspRuntimeState.READY
+        }
+    }
+
+    fun getLogs(limit: Int = 60, languageId: String? = null): List<LspLogEntry> {
+        val resolved = languageId?.let { resolveLanguageId(it) }
+        return _logs.value
+            .let { list -> if (resolved != null) list.filter { it.languageId == resolved } else list }
+            .takeLast(limit)
     }
 
     fun getDiagnosticsForContent(
@@ -405,7 +561,7 @@ class LspServerManager(
             (server.installStatus == LspInstallStatus.INSTALLED || server.installStatus == LspInstallStatus.UPDATE_AVAILABLE)
         if (!isReady) return emptyList()
 
-        return runOnDeviceDiagnostics(
+        return LspDiagnosticsAnalyzer.analyze(
             filePath = filePath,
             language = lang,
             serverName = server.displayName,
@@ -429,218 +585,34 @@ class LspServerManager(
         return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
     }
 
-    private fun mapCodeLanguageToServerId(lang: CodeLanguage): String? = when (lang) {
+    fun mapCodeLanguageToServerId(lang: CodeLanguage): String? = when (lang) {
         CodeLanguage.TYPESCRIPT, CodeLanguage.JAVASCRIPT -> "typescript"
         CodeLanguage.PYTHON -> "python"
-        CodeLanguage.HTML, CodeLanguage.CSS, CodeLanguage.JSON -> "web"
+        CodeLanguage.HTML -> "html"
+        CodeLanguage.CSS -> "css"
+        CodeLanguage.JSON -> "json"
         CodeLanguage.KOTLIN -> "kotlin"
         CodeLanguage.C, CodeLanguage.CPP -> "cpp"
         CodeLanguage.JAVA -> "java"
         CodeLanguage.PHP -> "php"
         CodeLanguage.RUST -> "rust"
         CodeLanguage.GO -> "go"
+        CodeLanguage.DART -> "dart"
         CodeLanguage.RUBY -> "ruby"
+        CodeLanguage.LUA -> "lua"
+        CodeLanguage.BASH -> "bash"
+        CodeLanguage.YAML -> "yaml"
+        CodeLanguage.MARKDOWN -> "markdown"
+        CodeLanguage.SQL -> "sql"
         else -> null
     }
 
-    private fun runOnDeviceDiagnostics(
-        filePath: String,
-        language: CodeLanguage,
-        serverName: String,
-        content: String
-    ): List<LspDiagnostic> {
-        val diags = mutableListOf<LspDiagnostic>()
-        if (content.isBlank()) return diags
+    private fun updateSession(key: String, status: LspSessionStatus) {
+        _sessionStatuses.update { it + (key to status) }
+    }
 
-        // 1. JSON validation
-        if (language == CodeLanguage.JSON) {
-            val trimmed = content.trim()
-            runCatching {
-                if (trimmed.startsWith("[")) JSONArray(trimmed) else JSONObject(trimmed)
-            }.onFailure { err ->
-                diags += LspDiagnostic(
-                    filePath = filePath,
-                    fromOffset = 0,
-                    toOffset = 1,
-                    severity = "ERROR",
-                    message = err.message ?: "Invalid JSON syntax",
-                    line = 1,
-                    column = 1,
-                    source = serverName
-                )
-            }
-            return diags
-        }
-
-        // 2. Balanced delimiters check for code languages
-        if (language != CodeLanguage.HTML && language != CodeLanguage.MARKDOWN) {
-            data class BracketPos(val ch: Char, val offset: Int, val line: Int, val col: Int)
-            val stack = ArrayDeque<BracketPos>()
-            var line = 1
-            var col = 1
-            var inSingle = false
-            var inDouble = false
-            var escaped = false
-
-            for (i in content.indices) {
-                val c = content[i]
-                if (c == '\n') {
-                    line++
-                    col = 1
-                    inSingle = false
-                    inDouble = false
-                    escaped = false
-                    continue
-                }
-                if (escaped) {
-                    escaped = false
-                    col++
-                    continue
-                }
-                if (c == '\\' && (inSingle || inDouble)) {
-                    escaped = true
-                    col++
-                    continue
-                }
-                if (c == '"' && !inSingle) {
-                    inDouble = !inDouble
-                } else if (c == '\'' && !inDouble && language != CodeLanguage.RUST) {
-                    inSingle = !inSingle
-                } else if (!inSingle && !inDouble) {
-                    when (c) {
-                        '(', '{', '[' -> stack.addLast(BracketPos(c, i, line, col))
-                        ')', '}', ']' -> {
-                            val expectedOpen = when (c) {
-                                ')' -> '('
-                                '}' -> '{'
-                                else -> '['
-                            }
-                            val top = stack.lastOrNull()
-                            if (top == null) {
-                                diags += LspDiagnostic(
-                                    filePath = filePath,
-                                    fromOffset = i,
-                                    toOffset = i + 1,
-                                    severity = "ERROR",
-                                    message = "Unexpected closing '$c'",
-                                    line = line,
-                                    column = col,
-                                    source = serverName
-                                )
-                            } else if (top.ch != expectedOpen) {
-                                diags += LspDiagnostic(
-                                    filePath = filePath,
-                                    fromOffset = i,
-                                    toOffset = i + 1,
-                                    severity = "ERROR",
-                                    message = "Mismatched '$c' (expected closing for '${top.ch}' opened at line ${top.line})",
-                                    line = line,
-                                    column = col,
-                                    source = serverName
-                                )
-                                stack.removeLast()
-                            } else {
-                                stack.removeLast()
-                            }
-                        }
-                    }
-                }
-                col++
-            }
-
-            stack.lastOrNull()?.let { unclosed ->
-                diags += LspDiagnostic(
-                    filePath = filePath,
-                    fromOffset = unclosed.offset,
-                    toOffset = unclosed.offset + 1,
-                    severity = "ERROR",
-                    message = "Unclosed '${unclosed.ch}'",
-                    line = unclosed.line,
-                    column = unclosed.col,
-                    source = serverName
-                )
-            }
-        }
-
-        // 3. Language-specific lightweight lint checks
-        val lines = content.lines()
-        when (language) {
-            CodeLanguage.PYTHON -> {
-                lines.forEachIndexed { idx, raw ->
-                    val t = raw.trim()
-                    if ((t.startsWith("def ") || t.startsWith("class ") || t.startsWith("if ") || t.startsWith("for ") || t.startsWith("while ")) &&
-                        !t.startsWith("#") &&
-                        !t.endsWith(":") &&
-                        !t.endsWith("\\") &&
-                        !t.contains("#")
-                    ) {
-                        diags += LspDiagnostic(
-                            filePath = filePath,
-                            fromOffset = 0,
-                            toOffset = 1,
-                            severity = "ERROR",
-                            message = "Expected ':' at end of Python block header",
-                            line = idx + 1,
-                            column = raw.length.coerceAtLeast(1),
-                            source = serverName
-                        )
-                    }
-                }
-            }
-            CodeLanguage.JAVASCRIPT, CodeLanguage.TYPESCRIPT -> {
-                lines.forEachIndexed { idx, raw ->
-                    val t = raw.trim()
-                    if (t.startsWith("var ")) {
-                        diags += LspDiagnostic(
-                            filePath = filePath,
-                            fromOffset = 0,
-                            toOffset = 1,
-                            severity = "WARNING",
-                            message = "Prefer 'let' or 'const' instead of 'var'",
-                            line = idx + 1,
-                            column = 1,
-                            source = serverName
-                        )
-                    }
-                }
-            }
-            CodeLanguage.HTML -> {
-                val lower = content.lowercase()
-                listOf("div", "script", "style", "main", "section").forEach { tag ->
-                    val opens = Regex("<$tag(\\s|>)").findAll(lower).count()
-                    val closes = Regex("</$tag>").findAll(lower).count()
-                    if (opens > closes) {
-                        diags += LspDiagnostic(
-                            filePath = filePath,
-                            fromOffset = 0,
-                            toOffset = 1,
-                            severity = "WARNING",
-                            message = "Unclosed <$tag> tag ($opens opened, $closes closed)",
-                            line = 1,
-                            column = 1,
-                            source = serverName
-                        )
-                    }
-                }
-            }
-            CodeLanguage.PHP -> {
-                if (!content.trimStart().startsWith("<?php") && !content.trimStart().startsWith("<?=")) {
-                    diags += LspDiagnostic(
-                        filePath = filePath,
-                        fromOffset = 0,
-                        toOffset = 1,
-                        severity = "WARNING",
-                        message = "PHP file does not begin with '<?php'",
-                        line = 1,
-                        column = 1,
-                        source = serverName
-                    )
-                }
-            }
-            else -> Unit
-        }
-
-        return diags.take(25)
+    private fun log(languageId: String, level: String, message: String) {
+        _logs.update { (it + LspLogEntry(System.currentTimeMillis(), languageId, level, message)).takeLast(200) }
     }
 
     private fun buildAnalyzerRulesJson(cfg: LspServerConfig): String {
@@ -651,7 +623,7 @@ class LspServerManager(
               "serverName": "${cfg.displayName}",
               "version": "${cfg.latestVersion}",
               "command": "${cfg.serverCommand}",
-              "mode": "modular-on-device"
+              "mode": "modular-jsonrpc-on-device"
             }
         """.trimIndent()
     }

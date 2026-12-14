@@ -141,6 +141,16 @@ class SafWorkspaceManager(private val context: Context) {
             }
         }
 
+    suspend fun findDocumentByRelativePath(treeUriString: String, relativePath: String): DocumentFile? =
+        withContext(Dispatchers.IO) {
+            var current = DocumentFile.fromTreeUri(context, Uri.parse(treeUriString)) ?: return@withContext null
+            val segments = relativePath.trim('/').split('/').filter { it.isNotBlank() }
+            for (segment in segments) {
+                current = current.findFile(segment) ?: return@withContext null
+            }
+            current
+        }
+
     suspend fun importSafTreeToInternal(
         treeUri: Uri,
         internalTargetDir: File

@@ -708,14 +708,16 @@ private fun CollapsibleBottomPanel(
                             )
                         }
                         val quickCmds = buildList {
-                            add("help")
-                            add("level")
+                            add("pwd")
                             add("ls")
                             add("git status")
+                            add("pkg list-installed")
+                            add("jcode lsp status")
+                            add("help")
                             if (linuxState.activeTerminalLevel >= 2) add("curl -I https://example.com")
                             if (linuxState.activeTerminalLevel >= 3) add("php -v")
                             if (linuxState.activeTerminalLevel >= 4) add("clangd")
-                            if (linuxState.activeTerminalLevel >= 5) add("uname")
+                            if (linuxState.activeTerminalLevel >= 5) add("apt list")
                             add("clear")
                         }
                         quickCmds.forEach { shortcut ->

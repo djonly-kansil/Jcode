@@ -78,6 +78,9 @@ fun JCodeRootApp(container: AppContainer) {
     val lspInstallingProgress by workspaceVm.lspInstallingProgress.collectAsStateWithLifecycle()
     val activeDiagnostics by workspaceVm.activeDiagnostics.collectAsStateWithLifecycle()
     val linuxState by workspaceVm.linuxModuleState.collectAsStateWithLifecycle()
+    val pkgSnapshot by container.pkgManager.snapshotFlow.collectAsStateWithLifecycle()
+    val lspSessions by container.lspManager.sessionStatusesFlow.collectAsStateWithLifecycle()
+    val lspLogs by container.lspManager.logsFlow.collectAsStateWithLifecycle()
 
     val gitUiState by gitVm.uiState.collectAsStateWithLifecycle()
     val accounts by accountsVm.accounts.collectAsStateWithLifecycle()
@@ -104,9 +107,10 @@ fun JCodeRootApp(container: AppContainer) {
         }
     }
 
-    val activeRepoDir = workspaceState.activeProject
-        ?.takeIf { !it.isExternalSaf }
-        ?.let { File(it.rootPathOrUri) }
+    val activeWorkspaceId = workspaceState.activeProject?.id ?: "global"
+    val activeRepoDir = workspaceState.activeProject?.let {
+        container.workspaceBridge.getWorkingDirectory(it)
+    }
 
     val currentDirectStorageMode = settings.workspaceStorageMode.let {
         if (it == WorkspaceStorageMode.EXTERNAL_SAF) WorkspaceStorageMode.INTERNAL else it
@@ -176,6 +180,7 @@ fun JCodeRootApp(container: AppContainer) {
             composable<SourceControlRoute> {
                 SourceControlScreen(
                     activeProject = workspaceState.activeProject,
+                    workRepoDir = activeRepoDir,
                     gitStatus = gitStatus,
                     gitUiState = gitUiState,
                     onBack = { navController.popBackStack() },
@@ -204,25 +209,26 @@ fun JCodeRootApp(container: AppContainer) {
                         navController.navigate(DiffViewerRoute)
                     },
                     onOpenFileInEditor = { relPath ->
-                        activeRepoDir?.let { dir ->
-                            workspaceVm.openFileByPath(File(dir, relPath).absolutePath)
-                            navController.popBackStack(WorkspaceRoute, inclusive = false)
-                        }
+                        workspaceVm.openRelativeFile(relPath)
+                        navController.popBackStack(WorkspaceRoute, inclusive = false)
                     },
                     onResolveConflict = { dir, path, strategy ->
                         gitVm.resolveConflict(dir, path, strategy) {
+                            workspaceVm.syncActiveBridgeToSafIfNeeded()
                             workspaceVm.reloadOpenFileIfPresent(path)
                             workspaceVm.refreshGitStatusDebounced(immediate = true)
                         }
                     },
                     onStashSave = { dir ->
                         gitVm.stashSave(dir) {
+                            workspaceVm.syncActiveBridgeToSafIfNeeded()
                             workspaceVm.refreshExplorerTree()
                             workspaceVm.refreshGitStatusDebounced(immediate = true)
                         }
                     },
                     onStashPop = { dir ->
                         gitVm.stashPop(dir) {
+                            workspaceVm.syncActiveBridgeToSafIfNeeded()
                             workspaceVm.refreshExplorerTree()
                             workspaceVm.refreshGitStatusDebounced(immediate = true)
                         }
@@ -309,12 +315,14 @@ fun JCodeRootApp(container: AppContainer) {
                     },
                     onPull = { dir ->
                         gitVm.pull(dir, gitStatus) {
+                            workspaceVm.syncActiveBridgeToSafIfNeeded()
                             workspaceVm.refreshExplorerTree()
                             workspaceVm.refreshGitStatusDebounced(immediate = true)
                         }
                     },
                     onResolveConflict = { dir, path, strategy ->
                         gitVm.resolveConflict(dir, path, strategy) {
+                            workspaceVm.syncActiveBridgeToSafIfNeeded()
                             workspaceVm.reloadOpenFileIfPresent(path)
                             workspaceVm.refreshGitStatusDebounced(immediate = true)
                         }
@@ -341,12 +349,14 @@ fun JCodeRootApp(container: AppContainer) {
                     },
                     onCheckoutBranch = { dir, name ->
                         gitVm.checkoutBranch(dir, name) {
+                            workspaceVm.syncActiveBridgeToSafIfNeeded()
                             workspaceVm.refreshExplorerTree()
                             workspaceVm.refreshGitStatusDebounced(immediate = true)
                         }
                     },
                     onMergeBranch = { dir, src ->
                         gitVm.mergeBranch(dir, src) {
+                            workspaceVm.syncActiveBridgeToSafIfNeeded()
                             workspaceVm.refreshExplorerTree()
                             workspaceVm.refreshGitStatusDebounced(immediate = true)
                         }
@@ -402,11 +412,17 @@ fun JCodeRootApp(container: AppContainer) {
                     activeProject = workspaceState.activeProject,
                     activeRemoteUrl = gitStatus.remoteUrl,
                     activeBranch = gitStatus.currentBranch,
+                    externalAppDataAvailable = workspaceVm.isExternalAppDataAvailable(),
+                    getProjectDisplayPath = { proj -> container.workspaceBridge.getDisplayPath(proj) },
                     onBack = { navController.popBackStack() },
                     onSwitchLocalProject = { proj ->
                         workspaceVm.switchProject(proj)
                         navController.popBackStack(WorkspaceRoute, inclusive = false)
                     },
+                    onRenameProject = workspaceVm::renameProject,
+                    onRelocateProject = workspaceVm::relocateProject,
+                    onRemoveProjectFromList = workspaceVm::removeProjectFromList,
+                    onDeleteProjectPermanently = workspaceVm::deleteProjectPermanently,
                     onSelectAccount = { acc -> accountsVm.selectAccount(acc.id) },
                     onLoadRepos = accountsVm::loadRepositoriesForAccount,
                     onCreateRemoteRepo = accountsVm::createRemoteRepository,
@@ -513,12 +529,19 @@ fun JCodeRootApp(container: AppContainer) {
                 LspManagerScreen(
                     configs = lspConfigs,
                     installingProgress = lspInstallingProgress,
+                    sessionStatuses = lspSessions,
+                    lspLogs = lspLogs,
+                    activeWorkspaceId = activeWorkspaceId,
                     appLanguage = settings.appLanguage,
                     storageUsedBytes = container.lspManager.getModuleStorageBytes(),
                     getServerDirPath = container.lspManager::getServerDirectoryPath,
                     onRescan = container.lspManager::rescanServers,
                     onInstallServer = { lang, url ->
-                        scope.launch { container.lspManager.installServer(lang, url) }
+                        scope.launch {
+                            container.lspManager.installServer(lang, url).onSuccess {
+                                container.lspManager.ensureSessionReady(activeWorkspaceId, lang)
+                            }
+                        }
                     },
                     onUpdateServer = { lang ->
                         scope.launch { container.lspManager.updateServer(lang) }
@@ -527,7 +550,18 @@ fun JCodeRootApp(container: AppContainer) {
                         scope.launch { container.lspManager.uninstallServer(lang) }
                     },
                     onToggleServer = { lang, enabled ->
-                        scope.launch { container.lspManager.toggleServer(lang, enabled, lspConfigs) }
+                        scope.launch {
+                            container.lspManager.toggleServer(lang, enabled, lspConfigs, activeWorkspaceId)
+                            if (enabled) {
+                                container.lspManager.ensureSessionReady(activeWorkspaceId, lang)
+                            }
+                        }
+                    },
+                    onRestartServer = { lang ->
+                        scope.launch { container.lspManager.restartSession(activeWorkspaceId, lang) }
+                    },
+                    onRepairServer = { lang ->
+                        scope.launch { container.lspManager.repairServer(lang, activeWorkspaceId) }
                     },
                     onUpdateCommand = { lang, cmd ->
                         scope.launch { container.lspManager.updateCommand(lang, cmd, lspConfigs) }
@@ -543,9 +577,16 @@ fun JCodeRootApp(container: AppContainer) {
                 LinuxModuleScreen(
                     state = linuxState,
                     levelSpecs = container.linuxRuntimeManager.levelSpecs,
+                    pkgSnapshot = pkgSnapshot,
                     appLanguage = settings.appLanguage,
                     onInstallLevel = { lvl, url ->
                         scope.launch { container.linuxRuntimeManager.installLevel(lvl, url) }
+                    },
+                    onUpdateLevel = { lvl ->
+                        scope.launch { container.linuxRuntimeManager.updateLevel(lvl) }
+                    },
+                    onRepairLevel = { lvl ->
+                        scope.launch { container.linuxRuntimeManager.repairLevel(lvl) }
                     },
                     onActivateLevel = { lvl ->
                         scope.launch { container.linuxRuntimeManager.activateLevel(lvl) }
@@ -561,6 +602,21 @@ fun JCodeRootApp(container: AppContainer) {
                     },
                     onClearStorage = {
                         scope.launch { container.linuxRuntimeManager.clearOptionalRuntimeStorage(linuxState) }
+                    },
+                    onPkgUpdate = {
+                        scope.launch { container.pkgManager.updateIndex() }
+                    },
+                    onPkgUpgrade = {
+                        scope.launch { container.pkgManager.upgradeAll() }
+                    },
+                    onPkgInstall = { pkgName ->
+                        scope.launch { container.pkgManager.install(listOf(pkgName)) }
+                    },
+                    onPkgUninstall = { pkgName ->
+                        scope.launch { container.pkgManager.uninstall(listOf(pkgName)) }
+                    },
+                    onPkgRepair = { pkgName ->
+                        scope.launch { container.pkgManager.repair(pkgName) }
                     },
                     onBack = { navController.popBackStack() }
                 )

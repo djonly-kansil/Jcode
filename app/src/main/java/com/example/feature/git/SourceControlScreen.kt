@@ -72,6 +72,7 @@ import java.io.File
 @Composable
 fun SourceControlScreen(
     activeProject: ProjectWorkspace?,
+    workRepoDir: File?,
     gitStatus: GitStatusSnapshot,
     gitUiState: GitScreenUiState,
     onBack: () -> Unit,
@@ -100,7 +101,7 @@ fun SourceControlScreen(
     var conflictTarget by remember { mutableStateOf<String?>(null) }
     var showRemoteDialog by remember { mutableStateOf(false) }
     var showTagDialog by remember { mutableStateOf(false) }
-    val repoDir = activeProject?.takeIf { !it.isExternalSaf }?.let { File(it.rootPathOrUri) }
+    val repoDir = workRepoDir ?: activeProject?.takeIf { !it.isExternalSaf }?.let { File(it.rootPathOrUri) }
 
     Scaffold(
         topBar = {
@@ -161,24 +162,18 @@ fun SourceControlScreen(
             }
 
             if (activeProject.isExternalSaf) {
-                Column(
-                    modifier = Modifier.fillMaxSize().padding(24.dp),
-                    verticalArrangement = Arrangement.Center,
-                    horizontalAlignment = Alignment.CenterHorizontally
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
                 ) {
-                    Text("External SAF Folder", style = MaterialTheme.typography.titleLarge)
-                    Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        "Android Storage Access Framework folders do not expose direct POSIX paths for JGit. Import this folder into JCode's internal workspace to enable full Git tracking.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        text = "SAF Bridge active (${activeProject.displayPath.ifBlank { activeProject.name }}) · Changes sync incrementally.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                     )
-                    Spacer(modifier = Modifier.height(16.dp))
-                    Button(onClick = onImportSafToInternal) {
-                        Text("Import to Internal Git Workspace")
-                    }
                 }
-                return@Scaffold
             }
 
             if (!gitStatus.isGitRepo && repoDir != null) {

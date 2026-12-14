@@ -134,17 +134,25 @@ class IdeWorkspaceViewModel(
     }
 
     private suspend fun loadAllProjects(subdir: String): List<ProjectWorkspace> {
-        val internal = container.internalWorkspaceManager.listProjects(subdir)
+        val hiddenIds = container.settingsRepository.hiddenProjectIdsFlow.first()
+        val internal = container.internalWorkspaceManager.listProjects(subdir).map { proj ->
+            proj.copy(displayPath = proj.rootPathOrUri)
+        }
         val safUris = container.settingsRepository.safWorkspaceUrisFlow.first()
         val safProjects = safUris.mapNotNull { uriStr ->
             val uri = Uri.parse(uriStr)
             if (container.safWorkspaceManager.hasPersistedPermission(uri)) {
-                container.safWorkspaceManager.getWorkspaceForTreeUri(uri)
+                container.safWorkspaceManager.getWorkspaceForTreeUri(uri)?.let { base ->
+                    base.copy(
+                        isGitRepo = container.workspaceBridge.hasGitRepoInBridge(uriStr),
+                        displayPath = container.workspaceBridge.formatSafDisplayPath(uri, base.name)
+                    )
+                }
             } else {
                 null
             }
         }
-        return internal + safProjects
+        return (internal + safProjects).filterNot { it.id in hiddenIds }
     }
 
     fun refreshProjects() {
@@ -189,30 +197,43 @@ class IdeWorkspaceViewModel(
 
     fun switchProject(project: ProjectWorkspace, openDefaultFile: Boolean = true) {
         viewModelScope.launch {
+            container.settingsRepository.unhideProjectId(project.id)
             container.settingsRepository.setActiveProjectId(project.id)
             container.settingsRepository.updateSettings { it.copy(workspaceStorageMode = project.storageMode) }
+            val resolvedProject = project.copy(
+                displayPath = container.workspaceBridge.getDisplayPath(project),
+                isGitRepo = if (project.isExternalSaf) {
+                    container.workspaceBridge.hasGitRepoInBridge(project.rootPathOrUri)
+                } else {
+                    File(project.rootPathOrUri, ".git").exists()
+                }
+            )
+            val workDir = container.workspaceBridge.getWorkingDirectory(resolvedProject)
             _uiState.update {
                 it.copy(
-                    activeProject = project,
-                    expandedFolders = setOf(project.rootPathOrUri),
+                    activeProject = resolvedProject,
+                    expandedFolders = setOf(resolvedProject.rootPathOrUri),
                     folderChildren = emptyMap(),
                     openTabs = emptyList(),
                     activeTabId = null,
                     multiSelectPaths = emptySet(),
                     isMultiSelectMode = false,
-                    terminalCwdPath = if (project.isExternalSaf) "" else project.rootPathOrUri,
+                    terminalCwdPath = workDir.absolutePath,
                     previewEntryFilePath = null
                 )
             }
-            loadFolderChildren(project.rootPathOrUri, 0)
+            if (resolvedProject.isExternalSaf) {
+                container.workspaceBridge.syncSafToBridge(resolvedProject)
+            }
+            loadFolderChildren(resolvedProject.rootPathOrUri, 0)
             refreshGitStatusDebounced(immediate = true)
             refreshProjects()
 
             if (openDefaultFile) {
-                val rootChildren = if (project.isExternalSaf) {
-                    container.safWorkspaceManager.listChildren(project.rootPathOrUri)
+                val rootChildren = if (resolvedProject.isExternalSaf) {
+                    container.safWorkspaceManager.listChildren(resolvedProject.rootPathOrUri)
                 } else {
-                    container.internalWorkspaceManager.listChildren(project.rootPathOrUri, project.rootPathOrUri)
+                    container.internalWorkspaceManager.listChildren(resolvedProject.rootPathOrUri, resolvedProject.rootPathOrUri)
                 }
                 val entry = rootChildren.firstOrNull { !it.isDirectory && it.name.equals("index.html", true) }
                     ?: rootChildren.firstOrNull { !it.isDirectory }
@@ -234,6 +255,7 @@ class IdeWorkspaceViewModel(
             val subdir = settings.value.defaultWorkspaceSubdir
             container.internalWorkspaceManager.createProject(name, template, subdir, mode)
                 .onSuccess { workspace ->
+                    container.settingsRepository.unhideProjectId(workspace.id)
                     refreshProjects()
                     switchProject(workspace, openDefaultFile = true)
                     postStatus("Created project '${workspace.name}'.")
@@ -245,15 +267,99 @@ class IdeWorkspaceViewModel(
     fun attachSafWorkspace(treeUri: Uri) {
         viewModelScope.launch {
             container.safWorkspaceManager.takePersistablePermission(treeUri)
-            container.settingsRepository.addSafWorkspaceUri(treeUri.toString())
+            val uriStr = treeUri.toString()
+            container.settingsRepository.addSafWorkspaceUri(uriStr)
+            container.settingsRepository.unhideProjectId(uriStr)
             val workspace = container.safWorkspaceManager.getWorkspaceForTreeUri(treeUri)
             if (workspace != null) {
+                val bridged = workspace.copy(
+                    isGitRepo = container.workspaceBridge.hasGitRepoInBridge(uriStr),
+                    displayPath = container.workspaceBridge.formatSafDisplayPath(treeUri, workspace.name)
+                )
                 refreshProjects()
-                switchProject(workspace, openDefaultFile = true)
-                postStatus("Opened external SAF folder '${workspace.name}'.")
+                switchProject(bridged, openDefaultFile = true)
+                postStatus("Opened external folder '${bridged.name}' (${bridged.displayPath}).")
             } else {
                 postError("Unable to read selected folder.")
             }
+        }
+    }
+
+    fun renameProject(project: ProjectWorkspace, newName: String) {
+        viewModelScope.launch {
+            val subdir = settings.value.defaultWorkspaceSubdir
+            container.workspaceBridge.renameProject(project, newName, subdir)
+                .onSuccess { updated ->
+                    refreshProjects()
+                    if (_uiState.value.activeProject?.id == project.id) {
+                        switchProject(updated, openDefaultFile = false)
+                    }
+                    postStatus("Renamed project to '${updated.name}'.")
+                }
+                .onFailure { err -> postError(err.message ?: "Unable to rename project.") }
+        }
+    }
+
+    fun relocateProject(
+        project: ProjectWorkspace,
+        targetMode: WorkspaceStorageMode,
+        safTreeUri: Uri? = null,
+        createSafSubfolder: Boolean = true
+    ) {
+        viewModelScope.launch {
+            val subdir = settings.value.defaultWorkspaceSubdir
+            container.workspaceBridge.relocateProject(project, targetMode, subdir, safTreeUri, createSafSubfolder)
+                .onSuccess { relocated ->
+                    refreshProjects()
+                    switchProject(relocated, openDefaultFile = true)
+                    postStatus("Moved '${relocated.name}' to ${container.workspaceBridge.getDisplayPath(relocated)}.")
+                }
+                .onFailure { err -> postError(err.message ?: "Unable to move project.") }
+        }
+    }
+
+    fun removeProjectFromList(project: ProjectWorkspace) {
+        viewModelScope.launch {
+            container.workspaceBridge.removeFromListOnly(project)
+                .onSuccess {
+                    val remaining = loadAllProjects(settings.value.defaultWorkspaceSubdir)
+                    _uiState.update { it.copy(projects = remaining) }
+                    if (_uiState.value.activeProject?.id == project.id) {
+                        val fallback = remaining.firstOrNull()
+                            ?: container.internalWorkspaceManager.ensureStarterProject(settings.value.defaultWorkspaceSubdir)
+                        switchProject(fallback, openDefaultFile = true)
+                    }
+                    postStatus("Removed '${project.name}' from recent list (files preserved on disk).")
+                }
+                .onFailure { err -> postError(err.message ?: "Unable to remove project from list.") }
+        }
+    }
+
+    fun deleteProjectPermanently(project: ProjectWorkspace) {
+        viewModelScope.launch {
+            val subdir = settings.value.defaultWorkspaceSubdir
+            container.workspaceBridge.deleteProjectPermanently(project, subdir)
+                .onSuccess {
+                    val remaining = loadAllProjects(subdir)
+                    _uiState.update { it.copy(projects = remaining) }
+                    if (_uiState.value.activeProject?.id == project.id) {
+                        val fallback = remaining.firstOrNull()
+                            ?: container.internalWorkspaceManager.ensureStarterProject(subdir)
+                        switchProject(fallback, openDefaultFile = true)
+                    }
+                    postStatus("Permanently deleted '${project.name}' and its files.")
+                }
+                .onFailure { err -> postError(err.message ?: "Unable to permanently delete project.") }
+        }
+    }
+
+    fun syncActiveBridgeToSafIfNeeded() {
+        val project = _uiState.value.activeProject ?: return
+        if (!project.isExternalSaf) return
+        viewModelScope.launch {
+            container.workspaceBridge.syncBridgeToSaf(project)
+            refreshExplorerTree()
+            refreshGitStatusDebounced(immediate = true)
         }
     }
 
@@ -480,6 +586,31 @@ class IdeWorkspaceViewModel(
         openFileNode(FileNode(name = name, pathOrUri = pathOrUri, isDirectory = false, isExternalSaf = project.isExternalSaf))
     }
 
+    fun openRelativeFile(relativePath: String) {
+        val project = _uiState.value.activeProject ?: return
+        val cleanRel = relativePath.trimStart('/')
+        if (cleanRel.isBlank()) return
+        if (project.isExternalSaf) {
+            viewModelScope.launch {
+                val doc = container.safWorkspaceManager.findDocumentByRelativePath(project.rootPathOrUri, cleanRel)
+                if (doc != null && doc.isFile) {
+                    openFileNode(
+                        FileNode(
+                            name = doc.name ?: cleanRel.substringAfterLast('/'),
+                            pathOrUri = doc.uri.toString(),
+                            isDirectory = false,
+                            isExternalSaf = true
+                        )
+                    )
+                } else {
+                    postError("File '$cleanRel' is not available in external SAF folder.")
+                }
+            }
+        } else {
+            openFileByPath(File(project.rootPathOrUri, cleanRel).absolutePath)
+        }
+    }
+
     fun openFileNode(node: FileNode) {
         if (node.isDirectory) {
             toggleFolder(node)
@@ -518,6 +649,12 @@ class IdeWorkspaceViewModel(
                     )
                 }
                 container.settingsRepository.addRecentFile(node.pathOrUri)
+                container.lspManager.mapCodeLanguageToServerId(CodeLanguage.fromFileName(node.name))?.let { srvId ->
+                    val cfg = lspConfigs.value.firstOrNull { it.languageId == srvId }
+                    if (cfg?.isEnabled == true) {
+                        container.lspManager.ensureSessionReady(project.id, srvId)
+                    }
+                }
             }.onFailure { err ->
                 postError(err.message ?: "Unable to open '${node.name}'.")
             }
@@ -655,23 +792,17 @@ class IdeWorkspaceViewModel(
 
     fun executeTerminalCommand(commandLine: String) {
         val project = _uiState.value.activeProject ?: return
-        if (project.isExternalSaf) {
-            appendTerminalEntry(TerminalEntry(UUID.randomUUID().toString(), "$ $commandLine", TerminalLineKind.COMMAND))
-            appendTerminalEntry(
-                TerminalEntry(
-                    UUID.randomUUID().toString(),
-                    "Terminal file & Git commands require an internal workspace. Use 'Import to Internal' from the drawer.",
-                    TerminalLineKind.STDERR
-                )
-            )
-            return
-        }
-        val rootDir = File(project.rootPathOrUri)
-        val cwd = _uiState.value.terminalCwdPath.takeIf { it.isNotBlank() }?.let { File(it) } ?: rootDir
+        val rootDir = container.workspaceBridge.getWorkingDirectory(project)
+        val displayRoot = container.workspaceBridge.getDisplayPath(project)
+        val rawCwd = _uiState.value.terminalCwdPath.takeIf { it.isNotBlank() }?.let { File(it) }
+        val cwd = if (rawCwd != null && rawCwd.canonicalPath.startsWith(rootDir.canonicalPath)) rawCwd else rootDir
         appendTerminalEntry(TerminalEntry(UUID.randomUUID().toString(), "$ $commandLine", TerminalLineKind.COMMAND))
         _uiState.update { it.copy(isTerminalRunning = true) }
 
         viewModelScope.launch {
+            if (project.isExternalSaf) {
+                container.workspaceBridge.syncSafToBridge(project)
+            }
             val s = settings.value
             val currentLevel = linuxModuleState.value.activeTerminalLevel
             val out = container.commandEngine.executeWithLevel(
@@ -680,11 +811,16 @@ class IdeWorkspaceViewModel(
                 currentDir = cwd,
                 gitAuthorName = s.gitUserName,
                 gitAuthorEmail = s.gitUserEmail,
-                activeLevel = currentLevel
+                activeLevel = currentLevel,
+                displayRootPath = displayRoot,
+                workspaceId = project.id
             )
             if (out.clearScreen) {
                 _uiState.update { it.copy(terminalLines = emptyList(), isTerminalRunning = false) }
                 return@launch
+            }
+            if (project.isExternalSaf && out.filesModified) {
+                container.workspaceBridge.syncBridgeToSaf(project)
             }
             val added = mutableListOf<TerminalEntry>()
             if (out.stdout.isNotBlank()) {
@@ -696,15 +832,15 @@ class IdeWorkspaceViewModel(
             _uiState.update { state ->
                 state.copy(
                     terminalLines = (state.terminalLines + added).takeLast(300),
-                    terminalCwdPath = out.newWorkingDir?.absolutePath ?: state.terminalCwdPath,
+                    terminalCwdPath = out.newWorkingDir?.absolutePath ?: cwd.absolutePath,
                     isTerminalRunning = false
                 )
             }
             out.openEditorFilePath?.let { pathToOpen ->
-                openFileByPath(pathToOpen)
+                if (!project.isExternalSaf) openFileByPath(pathToOpen)
             }
             refreshExplorerTree()
-            if (out.gitModified) {
+            if (out.gitModified || out.filesModified) {
                 refreshGitStatusDebounced(immediate = true)
             }
         }
@@ -736,15 +872,17 @@ class IdeWorkspaceViewModel(
 
     fun refreshGitStatusDebounced(immediate: Boolean = false) {
         val project = _uiState.value.activeProject ?: return
-        if (project.isExternalSaf) {
-            _gitStatus.value = GitStatusSnapshot(isGitRepo = false, repoName = project.name)
-            return
-        }
         statusDebounceJob?.cancel()
         statusDebounceJob = viewModelScope.launch {
             if (!immediate) delay(450)
-            val snapshot = container.jgitEngine.getStatus(File(project.rootPathOrUri))
-            _gitStatus.value = snapshot
+            if (project.isExternalSaf) {
+                container.workspaceBridge.syncSafToBridge(project)
+            }
+            val workDir = container.workspaceBridge.getWorkingDirectory(project)
+            val snapshot = container.jgitEngine.getStatus(workDir)
+            _gitStatus.value = snapshot.copy(
+                repoName = project.name.ifBlank { snapshot.repoName }
+            )
         }
     }
 

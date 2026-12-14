@@ -82,8 +82,14 @@ fun RepositoryManagerScreen(
     activeProject: ProjectWorkspace?,
     activeRemoteUrl: String?,
     activeBranch: String?,
+    externalAppDataAvailable: Boolean,
+    getProjectDisplayPath: (ProjectWorkspace) -> String,
     onBack: () -> Unit,
     onSwitchLocalProject: (ProjectWorkspace) -> Unit,
+    onRenameProject: (ProjectWorkspace, String) -> Unit,
+    onRelocateProject: (ProjectWorkspace, WorkspaceStorageMode, Uri?, Boolean) -> Unit,
+    onRemoveProjectFromList: (ProjectWorkspace) -> Unit,
+    onDeleteProjectPermanently: (ProjectWorkspace) -> Unit,
     onSelectAccount: (GitAccount) -> Unit,
     onLoadRepos: (GitAccount) -> Unit,
     onCreateRemoteRepo: (GitAccount, String, String, Boolean) -> Unit,
@@ -93,7 +99,14 @@ fun RepositoryManagerScreen(
     onNavigateAccounts: () -> Unit,
     onClearMessages: () -> Unit
 ) {
+    val strings = LocalAppStrings.current
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
     var showCreateRepoDialog by remember { mutableStateOf(false) }
+    var renameTarget by remember { mutableStateOf<ProjectWorkspace?>(null) }
+    var relocateTarget by remember { mutableStateOf<ProjectWorkspace?>(null) }
+    var deleteTarget by remember { mutableStateOf<ProjectWorkspace?>(null) }
+    var localNotice by remember { mutableStateOf<String?>(null) }
+
     val selectedAccount = accounts.firstOrNull { it.id == uiState.selectedAccountId }
         ?: accounts.firstOrNull { it.isDefault }
         ?: accounts.firstOrNull()
@@ -109,13 +122,13 @@ fun RepositoryManagerScreen(
             TopAppBar(
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = strings.back)
                     }
                 },
-                title = { Text("Repository Manager") },
+                title = { Text(strings.repositoryManager) },
                 actions = {
                     IconButton(onClick = { onOpenCloneScreen(null, selectedAccount?.id) }, modifier = Modifier.testTag("open_clone_btn")) {
-                        Icon(Icons.Default.CloudDownload, contentDescription = "Clone repository")
+                        Icon(Icons.Default.CloudDownload, contentDescription = strings.cloneTitle)
                     }
                 }
             )
@@ -135,7 +148,7 @@ fun RepositoryManagerScreen(
                 }
             }
 
-            (uiState.errorMessage ?: uiState.feedbackMessage)?.let { msg ->
+            (uiState.errorMessage ?: uiState.feedbackMessage ?: localNotice)?.let { msg ->
                 item {
                     val isErr = uiState.errorMessage != null
                     Surface(
@@ -145,39 +158,36 @@ fun RepositoryManagerScreen(
                     ) {
                         Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                             Text(msg, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-                            TextButton(onClick = onClearMessages) { Text("OK") }
+                            TextButton(onClick = {
+                                localNotice = null
+                                onClearMessages()
+                            }) { Text("OK") }
                         }
                     }
                 }
             }
 
-            // Local Projects Switcher
+            // Local Projects Manager & Switcher
             item {
-                Text("Local Workspaces (${localProjects.size})", style = MaterialTheme.typography.titleSmall)
+                Text("${strings.projectManageTitle} (${localProjects.size})", style = MaterialTheme.typography.titleSmall)
             }
             items(localProjects, key = { "local_${it.id}" }) { proj ->
                 val isCurrent = proj.id == activeProject?.id
-                Card(
-                    colors = CardDefaults.cardColors(
-                        containerColor = if (isCurrent) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer
-                    ),
-                    modifier = Modifier.fillMaxWidth().clickable { onSwitchLocalProject(proj) }
-                ) {
-                    Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.Folder, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(proj.name, style = MaterialTheme.typography.titleSmall)
-                            Text(
-                                if (proj.isGitRepo) "Git repository" else if (proj.isExternalSaf) "External SAF" else "Local project",
-                                style = MaterialTheme.typography.labelSmall
-                            )
-                        }
-                        if (isCurrent) {
-                            Text("ACTIVE", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                        }
-                    }
-                }
+                val exactPath = getProjectDisplayPath(proj)
+                LocalWorkspaceProjectCard(
+                    proj = proj,
+                    isCurrent = isCurrent,
+                    displayPath = exactPath,
+                    onSwitch = { onSwitchLocalProject(proj) },
+                    onCopyPath = {
+                        clipboard.setText(androidx.compose.ui.text.AnnotatedString(exactPath))
+                        localNotice = "${strings.projectPathCopiedMsg}: $exactPath"
+                    },
+                    onRequestRename = { renameTarget = proj },
+                    onRequestRelocate = { relocateTarget = proj },
+                    onRemoveFromList = { onRemoveProjectFromList(proj) },
+                    onRequestDeletePermanently = { deleteTarget = proj }
+                )
             }
 
             // GitHub Actions Section for current GitHub remote
@@ -291,6 +301,41 @@ fun RepositoryManagerScreen(
             onCreate = { name, desc, isPriv ->
                 showCreateRepoDialog = false
                 onCreateRemoteRepo(selectedAccount, name, desc, isPriv)
+            }
+        )
+    }
+
+    renameTarget?.let { target ->
+        RenameProjectDialog(
+            project = target,
+            onDismiss = { renameTarget = null },
+            onConfirm = { newName ->
+                renameTarget = null
+                onRenameProject(target, newName)
+            }
+        )
+    }
+
+    relocateTarget?.let { target ->
+        RelocateProjectDialog(
+            project = target,
+            externalAppDataAvailable = externalAppDataAvailable,
+            onDismiss = { relocateTarget = null },
+            onConfirm = { mode, safUri, createSub ->
+                relocateTarget = null
+                onRelocateProject(target, mode, safUri, createSub)
+            }
+        )
+    }
+
+    deleteTarget?.let { target ->
+        PermanentDeleteProjectDialog(
+            project = target,
+            exactLocation = getProjectDisplayPath(target),
+            onDismiss = { deleteTarget = null },
+            onConfirm = {
+                deleteTarget = null
+                onDeleteProjectPermanently(target)
             }
         )
     }

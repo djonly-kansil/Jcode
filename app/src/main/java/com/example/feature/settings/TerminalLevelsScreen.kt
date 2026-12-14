@@ -18,11 +18,13 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -39,11 +41,14 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -56,6 +61,7 @@ import androidx.compose.ui.unit.dp
 import com.example.core.common.LocalAppStrings
 import com.example.core.model.AppLanguage
 import com.example.core.model.LinuxModuleState
+import com.example.core.model.PkgDatabaseSnapshot
 import com.example.core.model.TerminalLevelSpec
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.LocalJCodeColors
@@ -66,19 +72,28 @@ import kotlinx.coroutines.launch
 fun LinuxModuleScreen(
     state: LinuxModuleState,
     levelSpecs: List<TerminalLevelSpec>,
+    pkgSnapshot: PkgDatabaseSnapshot,
     appLanguage: AppLanguage,
     onInstallLevel: (Int, String) -> Unit,
+    onUpdateLevel: (Int) -> Unit,
+    onRepairLevel: (Int) -> Unit,
     onActivateLevel: (Int) -> Unit,
     onUninstallLevel: (Int) -> Unit,
     onSaveArchiveUrl: (Int, String) -> Unit,
     onSetConsent: (Boolean) -> Unit,
     onClearStorage: () -> Unit,
+    onPkgUpdate: () -> Unit,
+    onPkgUpgrade: () -> Unit,
+    onPkgInstall: (String) -> Unit,
+    onPkgUninstall: (String) -> Unit,
+    onPkgRepair: (String?) -> Unit,
     onBack: () -> Unit
 ) {
     val strings = LocalAppStrings.current
     val isIndonesian = appLanguage == AppLanguage.INDONESIAN
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+    var selectedTabIndex by remember { mutableIntStateOf(0) }
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -93,84 +108,147 @@ fun LinuxModuleScreen(
             )
         }
     ) { innerPadding ->
-        LazyColumn(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            item {
-                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth().padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.Terminal, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(state.activeRuntimeName, style = MaterialTheme.typography.titleMedium)
-                        }
-                        Text(strings.terminalLevelsSubtitle, style = MaterialTheme.typography.bodySmall)
-                        Text(
-                            "${strings.terminalRuntimeStorageLabel}: ${state.storageUsedBytes / 1024} KB · Root: No",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontFamily = JetBrainsMono,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(checked = state.permissionGranted, onCheckedChange = onSetConsent)
-                            Text(
-                                if (isIndonesian) "Izinkan penyimpanan runtime user-space opsional"
-                                else "Allow optional user-space runtime storage",
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                        }
-                        if (state.storageUsedBytes > 0L) {
-                            OutlinedButton(onClick = onClearStorage) {
-                                Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
+            TabRow(selectedTabIndex = selectedTabIndex) {
+                Tab(
+                    selected = selectedTabIndex == 0,
+                    onClick = { selectedTabIndex = 0 },
+                    text = { Text(strings.terminalLevelsTabLabel, maxLines = 1) },
+                    modifier = Modifier.testTag("terminal_tab_levels")
+                )
+                Tab(
+                    selected = selectedTabIndex == 1,
+                    onClick = { selectedTabIndex = 1 },
+                    text = { Text("${strings.terminalPkgTabLabel} (${pkgSnapshot.installedCount})", maxLines = 1) },
+                    modifier = Modifier.testTag("terminal_tab_pkg")
+                )
+            }
+
+            if (selectedTabIndex == 0) {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    item {
+                        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Default.Terminal, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(state.activeRuntimeName, style = MaterialTheme.typography.titleMedium)
+                                }
+                                Text(strings.terminalLevelsSubtitle, style = MaterialTheme.typography.bodySmall)
                                 Text(
-                                    if (isIndonesian) "Bersihkan Semua Penyimpanan Runtime"
-                                    else "Clear All Optional Runtime Storage"
+                                    "${strings.terminalRuntimeStorageLabel}: ${state.storageUsedBytes / 1024} KB · Root: No",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontFamily = JetBrainsMono,
+                                    color = MaterialTheme.colorScheme.primary
                                 )
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Checkbox(checked = state.permissionGranted, onCheckedChange = onSetConsent)
+                                    Text(
+                                        if (isIndonesian) "Izinkan penyimpanan runtime user-space opsional"
+                                        else "Allow optional user-space runtime storage",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                                if (state.storageUsedBytes > 0L) {
+                                    OutlinedButton(onClick = onClearStorage) {
+                                        Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            if (isIndonesian) "Bersihkan Semua Penyimpanan Runtime"
+                                            else "Clear All Optional Runtime Storage"
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
+
+                    items(levelSpecs, key = { it.level.levelNumber }) { spec ->
+                        val lvlNum = spec.level.levelNumber
+                        val isInstalled = lvlNum in state.installedLevels || lvlNum == 1
+                        val isBroken = lvlNum in state.brokenLevels
+                        val isActive = state.activeTerminalLevel == lvlNum
+                        val isInstallingThis = state.isInstallingLevel == lvlNum
+                        val savedUrl = state.levelArchiveUrls[lvlNum].orEmpty()
+                        val installedVer = state.levelVersions[lvlNum].orEmpty()
+
+                        TerminalLevelCard(
+                            spec = spec,
+                            isIndonesian = isIndonesian,
+                            isInstalled = isInstalled,
+                            isBroken = isBroken,
+                            isActive = isActive,
+                            isInstalling = isInstallingThis,
+                            installProgress = if (isInstallingThis) state.installProgress else 0f,
+                            installStatusMsg = if (isInstallingThis) state.installStatusMessage else "",
+                            installedVersion = installedVer,
+                            savedArchiveUrl = savedUrl,
+                            diskBytes = state.levelStorageBytes[lvlNum] ?: 0L,
+                            onInstall = { url ->
+                                onInstallLevel(lvlNum, url)
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("Level $lvlNum · ${spec.level.displayName}")
+                                }
+                            },
+                            onUpdate = {
+                                onUpdateLevel(lvlNum)
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("${strings.terminalUpdateLevelBtn} Level $lvlNum")
+                                }
+                            },
+                            onRepair = {
+                                onRepairLevel(lvlNum)
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("${strings.terminalRepairLevelBtn} Level $lvlNum")
+                                }
+                            },
+                            onActivate = {
+                                onActivateLevel(lvlNum)
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("${strings.terminalActiveLevelBadge}: Level $lvlNum · ${spec.level.displayName}")
+                                }
+                            },
+                            onUninstall = { onUninstallLevel(lvlNum) },
+                            onSaveArchiveUrl = { url -> onSaveArchiveUrl(lvlNum, url) }
+                        )
+                    }
                 }
-            }
-
-            items(levelSpecs, key = { it.level.levelNumber }) { spec ->
-                val lvlNum = spec.level.levelNumber
-                val isInstalled = lvlNum in state.installedLevels || lvlNum == 1
-                val isActive = state.activeTerminalLevel == lvlNum
-                val isInstallingThis = state.isInstallingLevel == lvlNum
-                val savedUrl = state.levelArchiveUrls[lvlNum].orEmpty()
-
-                TerminalLevelCard(
-                    spec = spec,
+            } else {
+                PkgManagerTabContent(
+                    snapshot = pkgSnapshot,
                     isIndonesian = isIndonesian,
-                    isInstalled = isInstalled,
-                    isActive = isActive,
-                    isInstalling = isInstallingThis,
-                    installProgress = if (isInstallingThis) state.installProgress else 0f,
-                    installStatusMsg = if (isInstallingThis) state.installStatusMessage else "",
-                    savedArchiveUrl = savedUrl,
-                    diskBytes = state.levelStorageBytes[lvlNum] ?: 0L,
-                    onInstall = { url ->
-                        onInstallLevel(lvlNum, url)
-                        scope.launch {
-                            snackbarHostState.showSnackbar("Level $lvlNum · ${spec.level.displayName}")
-                        }
+                    onPkgUpdate = {
+                        onPkgUpdate()
+                        scope.launch { snackbarHostState.showSnackbar("pkg update...") }
                     },
-                    onActivate = {
-                        onActivateLevel(lvlNum)
-                        scope.launch {
-                            snackbarHostState.showSnackbar("${strings.terminalActiveLevelBadge}: Level $lvlNum · ${spec.level.displayName}")
-                        }
+                    onPkgUpgrade = {
+                        onPkgUpgrade()
+                        scope.launch { snackbarHostState.showSnackbar("pkg upgrade...") }
                     },
-                    onUninstall = { onUninstallLevel(lvlNum) },
-                    onSaveArchiveUrl = { url -> onSaveArchiveUrl(lvlNum, url) }
+                    onPkgInstall = { pkgName ->
+                        onPkgInstall(pkgName)
+                        scope.launch { snackbarHostState.showSnackbar("pkg install $pkgName") }
+                    },
+                    onPkgUninstall = { pkgName ->
+                        onPkgUninstall(pkgName)
+                        scope.launch { snackbarHostState.showSnackbar("pkg uninstall $pkgName") }
+                    },
+                    onPkgRepair = { pkgName ->
+                        onPkgRepair(pkgName)
+                        scope.launch { snackbarHostState.showSnackbar("pkg repair ${pkgName ?: "all"}") }
+                    }
                 )
             }
         }
@@ -183,13 +261,17 @@ private fun TerminalLevelCard(
     spec: TerminalLevelSpec,
     isIndonesian: Boolean,
     isInstalled: Boolean,
+    isBroken: Boolean,
     isActive: Boolean,
     isInstalling: Boolean,
     installProgress: Float,
     installStatusMsg: String,
+    installedVersion: String,
     savedArchiveUrl: String,
     diskBytes: Long,
     onInstall: (String) -> Unit,
+    onUpdate: () -> Unit,
+    onRepair: () -> Unit,
     onActivate: () -> Unit,
     onUninstall: () -> Unit,
     onSaveArchiveUrl: (String) -> Unit
@@ -206,11 +288,13 @@ private fun TerminalLevelCard(
     val androidNote = if (isIndonesian) spec.androidNoteId else spec.androidNoteEn
 
     val statusText = when {
+        isBroken -> strings.pkgBrokenBadge
         isActive -> strings.terminalActiveLevelBadge
         isInstalled -> strings.terminalInstalledLevelBadge
         else -> strings.terminalNotInstalledBadge
     }
     val statusColor = when {
+        isBroken -> semanticColors.deleted
         isActive -> semanticColors.added
         isInstalled -> MaterialTheme.colorScheme.primary
         else -> MaterialTheme.colorScheme.onSurfaceVariant
@@ -224,7 +308,11 @@ private fun TerminalLevelCard(
                 MaterialTheme.colorScheme.surfaceContainer
             }
         ),
-        border = if (isActive) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
+        border = when {
+            isBroken -> BorderStroke(1.5.dp, semanticColors.deleted)
+            isActive -> BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
+            else -> null
+        },
         modifier = Modifier
             .fillMaxWidth()
             .testTag("terminal_level_card_${lvl.levelNumber}")
@@ -244,9 +332,11 @@ private fun TerminalLevelCard(
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold
                     )
+                    val verSuffix = if (installedVersion.isNotBlank()) " · v$installedVersion" else ""
                     Text(
                         text = "$tierLabel · ${strings.terminalStorageFootprintLabel}: $sizeLabel" +
-                            if (diskBytes > 0L) " (${diskBytes / 1024} KB)" else "",
+                            (if (diskBytes > 0L) " (${diskBytes / 1024} KB)" else "") +
+                            verSuffix,
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = JetBrainsMono,
                         color = MaterialTheme.colorScheme.primary
@@ -336,7 +426,10 @@ private fun TerminalLevelCard(
                     Text(installStatusMsg, style = MaterialTheme.typography.labelSmall)
                 }
             } else {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     if (lvl.levelNumber == 1) {
                         if (!isActive) {
                             Button(
@@ -371,6 +464,22 @@ private fun TerminalLevelCard(
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(strings.terminalActivateLevelBtn)
                             }
+                        }
+                        OutlinedButton(
+                            onClick = onUpdate,
+                            modifier = Modifier.testTag("terminal_update_btn_${lvl.levelNumber}")
+                        ) {
+                            Icon(Icons.Default.SystemUpdate, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(strings.terminalUpdateLevelBtn)
+                        }
+                        OutlinedButton(
+                            onClick = onRepair,
+                            modifier = Modifier.testTag("terminal_repair_btn_${lvl.levelNumber}")
+                        ) {
+                            Icon(Icons.Default.Build, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(strings.terminalRepairLevelBtn)
                         }
                         OutlinedButton(
                             onClick = onUninstall,

@@ -31,7 +31,8 @@ data class ProjectWorkspace(
     val isExternalSaf: Boolean = false,
     val isGitRepo: Boolean = false,
     val lastOpenedMillis: Long = System.currentTimeMillis(),
-    val storageMode: WorkspaceStorageMode = if (isExternalSaf) WorkspaceStorageMode.EXTERNAL_SAF else WorkspaceStorageMode.INTERNAL
+    val storageMode: WorkspaceStorageMode = if (isExternalSaf) WorkspaceStorageMode.EXTERNAL_SAF else WorkspaceStorageMode.INTERNAL,
+    val displayPath: String = ""
 )
 
 enum class GitFileChangeKind {
