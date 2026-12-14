@@ -9,10 +9,15 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Language
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -36,35 +41,49 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.core.common.LocalAppStrings
+import com.example.core.model.AppLanguage
 import com.example.core.model.IdeSettings
+import com.example.core.model.ProjectWorkspace
+import com.example.core.model.WorkspaceStorageMode
 import com.example.ui.theme.AppThemeMode
+import com.example.ui.theme.JetBrainsMono
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
     settings: IdeSettings,
+    activeProject: ProjectWorkspace?,
     onUpdateSettings: ((IdeSettings) -> IdeSettings) -> Unit,
+    onOpenWorkspacePicker: () -> Unit,
     onNavigateAccounts: () -> Unit,
     onNavigateLsp: () -> Unit,
     onNavigateLinux: () -> Unit,
     onNavigateBackup: () -> Unit,
     onBack: () -> Unit
 ) {
+    val strings = LocalAppStrings.current
     var gitName by remember(settings.gitUserName) { mutableStateOf(settings.gitUserName) }
     var gitEmail by remember(settings.gitUserEmail) { mutableStateOf(settings.gitUserEmail) }
     var workspaceSubdir by remember(settings.defaultWorkspaceSubdir) { mutableStateOf(settings.defaultWorkspaceSubdir) }
     var oauthClientId by remember(settings.githubOAuthClientId) { mutableStateOf(settings.githubOAuthClientId) }
+
+    val workspaceModeLabel = when (activeProject?.storageMode ?: settings.workspaceStorageMode) {
+        WorkspaceStorageMode.INTERNAL -> strings.workspaceInternalLabel
+        WorkspaceStorageMode.EXTERNAL_APP_DATA -> strings.workspaceAndroidDataLabel
+        WorkspaceStorageMode.EXTERNAL_SAF -> strings.workspaceSafLabel
+    }
 
     Scaffold(
         topBar = {
             TopAppBar(
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = strings.back)
                     }
                 },
-                title = { Text("Settings") }
+                title = { Text(strings.settings) }
             )
         }
     ) { innerPadding ->
@@ -75,38 +94,92 @@ fun SettingsScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Theme
+            // Appearance & Language
             item {
-                SettingsGroupCard("Appearance") {
-                    Text("Theme", style = MaterialTheme.typography.labelLarge)
+                SettingsGroupCard(strings.appearanceSection) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Language, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(strings.appLanguageLabel, style = MaterialTheme.typography.labelLarge)
+                    }
+                    Text(
+                        strings.appLanguageSubtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        AppLanguage.entries.forEach { lang ->
+                            FilterChip(
+                                selected = settings.appLanguage == lang,
+                                onClick = { onUpdateSettings { it.copy(appLanguage = lang) } },
+                                label = { Text(lang.displayLabel) },
+                                modifier = Modifier.testTag("settings_lang_${lang.code}")
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
+                    Text(strings.themeLabel, style = MaterialTheme.typography.labelLarge)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         AppThemeMode.entries.forEach { mode ->
+                            val label = when (mode) {
+                                AppThemeMode.DARK -> strings.themeDark
+                                AppThemeMode.LIGHT -> strings.themeLight
+                                AppThemeMode.SYSTEM -> strings.themeSystem
+                            }
                             FilterChip(
                                 selected = settings.themeMode == mode,
                                 onClick = { onUpdateSettings { it.copy(themeMode = mode) } },
-                                label = { Text(mode.name.lowercase().replaceFirstChar { c -> c.uppercase() }) }
+                                label = { Text(label) }
                             )
                         }
                     }
                     ToggleRow(
-                        title = "Material You Dynamic Colors",
-                        subtitle = "Use Android 12+ wallpaper palette accents",
+                        title = strings.dynamicColorsTitle,
+                        subtitle = strings.dynamicColorsSubtitle,
                         checked = settings.useDynamicColors,
                         onCheckedChange = { checked -> onUpdateSettings { it.copy(useDynamicColors = checked) } }
                     )
                 }
             }
 
+            // Workspace Storage Picker (Internal / External -> Android/data or Manual SAF)
+            item {
+                SettingsGroupCard(strings.workspaceStorageSection) {
+                    Text(
+                        "${strings.currentWorkspaceLocation}: ${activeProject?.name ?: "-"} ($workspaceModeLabel)",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    if (activeProject != null) {
+                        Text(
+                            activeProject.rootPathOrUri,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = JetBrainsMono,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Button(
+                        onClick = onOpenWorkspacePicker,
+                        modifier = Modifier.fillMaxWidth().testTag("settings_choose_workspace_btn")
+                    ) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(strings.chooseWorkspaceBtn)
+                    }
+                }
+            }
+
             // Code Editor
             item {
-                SettingsGroupCard("Code Editor (CodeMirror 6)") {
-                    Text("Editor Font Size: ${settings.fontSizeSp} sp", style = MaterialTheme.typography.labelLarge)
+                SettingsGroupCard(strings.codeEditorSection) {
+                    Text("${strings.editorFontSize}: ${settings.fontSizeSp} sp", style = MaterialTheme.typography.labelLarge)
                     Slider(
                         value = settings.fontSizeSp.toFloat(),
                         onValueChange = { v -> onUpdateSettings { it.copy(fontSizeSp = v.roundToInt()) } },
                         valueRange = 10f..24f
                     )
-                    Text("Editor Font Family", style = MaterialTheme.typography.labelLarge)
+                    Text(strings.editorFontFamily, style = MaterialTheme.typography.labelLarge)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf("JetBrains Mono", "monospace", "Roboto Mono").forEach { fam ->
                             FilterChip(
@@ -116,49 +189,49 @@ fun SettingsScreen(
                             )
                         }
                     }
-                    Text("Tab Size", style = MaterialTheme.typography.labelLarge)
+                    Text(strings.tabSizeLabel, style = MaterialTheme.typography.labelLarge)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf(2, 4).forEach { size ->
                             FilterChip(
                                 selected = settings.tabSize == size,
                                 onClick = { onUpdateSettings { it.copy(tabSize = size) } },
-                                label = { Text("$size spaces") }
+                                label = { Text("$size ${strings.spacesSuffix}") }
                             )
                         }
                     }
                     ToggleRow(
-                        title = "Word Wrap",
-                        subtitle = "Wrap long lines within viewport width",
+                        title = strings.wordWrapTitle,
+                        subtitle = strings.wordWrapSubtitle,
                         checked = settings.wordWrap,
                         onCheckedChange = { c -> onUpdateSettings { it.copy(wordWrap = c) } }
                     )
                     ToggleRow(
-                        title = "Line Numbers",
-                        subtitle = "Display gutter line numbers and folding",
+                        title = strings.lineNumbersTitle,
+                        subtitle = strings.lineNumbersSubtitle,
                         checked = settings.lineNumbers,
                         onCheckedChange = { c -> onUpdateSettings { it.copy(lineNumbers = c) } }
                     )
                     ToggleRow(
-                        title = "Minimap",
-                        subtitle = "Disable on low-memory Android 12 devices",
+                        title = strings.minimapTitle,
+                        subtitle = strings.minimapSubtitle,
                         checked = settings.minimapEnabled,
                         onCheckedChange = { c -> onUpdateSettings { it.copy(minimapEnabled = c) } }
                     )
                     ToggleRow(
-                        title = "Auto-Save",
-                        subtitle = "Automatically write edits after a short pause",
+                        title = strings.autoSaveTitle,
+                        subtitle = strings.autoSaveSubtitle,
                         checked = settings.autoSaveEnabled,
                         onCheckedChange = { c -> onUpdateSettings { it.copy(autoSaveEnabled = c) } }
                     )
                     ToggleRow(
-                        title = "Auto-Close Brackets",
-                        subtitle = "Automatically insert closing (), {}, [], and quotes",
+                        title = strings.autoCloseBracketsTitle,
+                        subtitle = strings.autoCloseBracketsSubtitle,
                         checked = settings.autoCloseBrackets,
                         onCheckedChange = { c -> onUpdateSettings { it.copy(autoCloseBrackets = c) } }
                     )
                     ToggleRow(
-                        title = "Local Autocomplete & Snippets",
-                        subtitle = "Provide offline keyword and snippet suggestions",
+                        title = strings.autocompleteTitle,
+                        subtitle = strings.autocompleteSubtitle,
                         checked = settings.autocompleteEnabled,
                         onCheckedChange = { c -> onUpdateSettings { it.copy(autocompleteEnabled = c) } }
                     )
@@ -167,22 +240,22 @@ fun SettingsScreen(
 
             // Terminal & Preview
             item {
-                SettingsGroupCard("Terminal & Web Preview") {
-                    Text("Terminal Font Size: ${settings.terminalFontSizeSp} sp", style = MaterialTheme.typography.labelLarge)
+                SettingsGroupCard(strings.terminalPreviewSection) {
+                    Text("${strings.terminalFontSize}: ${settings.terminalFontSizeSp} sp", style = MaterialTheme.typography.labelLarge)
                     Slider(
                         value = settings.terminalFontSizeSp.toFloat(),
                         onValueChange = { v -> onUpdateSettings { it.copy(terminalFontSizeSp = v.roundToInt()) } },
                         valueRange = 10f..18f
                     )
                     ToggleRow(
-                        title = "Enable JavaScript in Web Preview",
-                        subtitle = "Allow JS execution inside isolated project preview",
+                        title = strings.previewJsTitle,
+                        subtitle = strings.previewJsSubtitle,
                         checked = settings.previewJavaScriptEnabled,
                         onCheckedChange = { c -> onUpdateSettings { it.copy(previewJavaScriptEnabled = c) } }
                     )
                     ToggleRow(
-                        title = "Refresh Preview After Saving",
-                        subtitle = "Automatically reload HTML preview when saving files",
+                        title = strings.previewReloadTitle,
+                        subtitle = strings.previewReloadSubtitle,
                         checked = settings.previewAutoReloadOnSave,
                         onCheckedChange = { c -> onUpdateSettings { it.copy(previewAutoReloadOnSave = c) } }
                     )
@@ -191,9 +264,9 @@ fun SettingsScreen(
 
             // Git Identity & Workspace Directory
             item {
-                SettingsGroupCard("Git Identity & Workspace") {
+                SettingsGroupCard(strings.gitIdentitySection) {
                     Text(
-                        "Configured independently from GitHub/GitLab/Bitbucket credentials.",
+                        strings.gitIdentityHint,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -223,7 +296,7 @@ fun SettingsScreen(
                             workspaceSubdir = it
                             onUpdateSettings { s -> s.copy(defaultWorkspaceSubdir = it) }
                         },
-                        label = { Text("Default internal project directory") },
+                        label = { Text(strings.defaultSubdirLabel) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -233,7 +306,7 @@ fun SettingsScreen(
                             oauthClientId = it
                             onUpdateSettings { s -> s.copy(githubOAuthClientId = it) }
                         },
-                        label = { Text("GitHub OAuth Device Flow Client ID (optional)") },
+                        label = { Text(strings.githubClientIdLabel) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -242,23 +315,23 @@ fun SettingsScreen(
 
             // Integrations & Optional Modules
             item {
-                SettingsGroupCard("Accounts, Modules & Backup") {
-                    NavigationRow("Git Accounts & Credentials", "Manage GitHub, GitLab, Bitbucket & HTTPS tokens", onNavigateAccounts)
+                SettingsGroupCard(strings.accountsModulesSection) {
+                    NavigationRow(strings.gitAccountsCredentials, strings.accountsRowSubtitle, onNavigateAccounts)
                     HorizontalDivider()
-                    NavigationRow("Language Services (LSP)", "Configure optional external language servers", onNavigateLsp)
+                    NavigationRow(strings.languageServicesLsp, strings.lspRowSubtitle, onNavigateLsp)
                     HorizontalDivider()
-                    NavigationRow("Optional Linux Runtime", "Manage on-demand shell module & storage", onNavigateLinux)
+                    NavigationRow(strings.optionalLinuxRuntime, strings.linuxRowSubtitle, onNavigateLinux)
                     HorizontalDivider()
-                    NavigationRow("Backup & Restore", "Export or restore projects as ZIP (excludes tokens)", onNavigateBackup)
+                    NavigationRow(strings.backupRestore, strings.backupRowSubtitle, onNavigateBackup)
                 }
             }
 
             // App Info
             item {
-                SettingsGroupCard("Application Information") {
+                SettingsGroupCard(strings.appInfoSection) {
                     Text("JCode Mobile IDE v1.0.0", style = MaterialTheme.typography.titleSmall)
                     Text(
-                        "Native Kotlin + Jetpack Compose · Android 12+ (API 31+) · Offline CodeMirror 6 · Eclipse JGit",
+                        strings.appInfoSubtitle,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

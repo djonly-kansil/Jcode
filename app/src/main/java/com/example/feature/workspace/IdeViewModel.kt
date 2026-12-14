@@ -16,6 +16,7 @@ import com.example.core.model.PreviewConsoleEntry
 import com.example.core.model.ProjectWorkspace
 import com.example.core.model.TerminalEntry
 import com.example.core.model.TerminalLineKind
+import com.example.core.model.WorkspaceStorageMode
 import com.example.storage.InternalWorkspaceManager
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -139,9 +140,42 @@ class IdeWorkspaceViewModel(
         }
     }
 
+    fun getStorageDisplayPath(mode: WorkspaceStorageMode): String {
+        val subdir = settings.value.defaultWorkspaceSubdir
+        return container.internalWorkspaceManager.getDisplayPath(subdir, mode)
+    }
+
+    fun isExternalAppDataAvailable(): Boolean =
+        container.internalWorkspaceManager.isExternalAppDataAvailable()
+
+    fun switchWorkspaceStorageMode(mode: WorkspaceStorageMode) {
+        if (mode == WorkspaceStorageMode.EXTERNAL_SAF) return
+        viewModelScope.launch {
+            val subdir = settings.value.defaultWorkspaceSubdir
+            if (mode == WorkspaceStorageMode.EXTERNAL_APP_DATA && !container.internalWorkspaceManager.isExternalAppDataAvailable()) {
+                postError("External Android/data storage is unavailable on this device.")
+                return@launch
+            }
+            container.settingsRepository.updateSettings { it.copy(workspaceStorageMode = mode) }
+            val existing = container.internalWorkspaceManager.listProjects(subdir, mode)
+            val target = existing.firstOrNull()
+                ?: container.internalWorkspaceManager.ensureStarterProject(subdir, mode)
+            refreshProjects()
+            switchProject(target, openDefaultFile = true)
+            postStatus(
+                if (mode == WorkspaceStorageMode.EXTERNAL_APP_DATA) {
+                    "Switched to Android/data workspace: ${target.name}"
+                } else {
+                    "Switched to internal workspace: ${target.name}"
+                }
+            )
+        }
+    }
+
     fun switchProject(project: ProjectWorkspace, openDefaultFile: Boolean = true) {
         viewModelScope.launch {
             container.settingsRepository.setActiveProjectId(project.id)
+            container.settingsRepository.updateSettings { it.copy(workspaceStorageMode = project.storageMode) }
             _uiState.update {
                 it.copy(
                     activeProject = project,
@@ -174,10 +208,16 @@ class IdeWorkspaceViewModel(
         }
     }
 
-    fun createProject(name: String, template: InternalWorkspaceManager.ProjectTemplate) {
+    fun createProject(
+        name: String,
+        template: InternalWorkspaceManager.ProjectTemplate,
+        mode: WorkspaceStorageMode = settings.value.workspaceStorageMode.let {
+            if (it == WorkspaceStorageMode.EXTERNAL_SAF) WorkspaceStorageMode.INTERNAL else it
+        }
+    ) {
         viewModelScope.launch {
             val subdir = settings.value.defaultWorkspaceSubdir
-            container.internalWorkspaceManager.createProject(name, template, subdir)
+            container.internalWorkspaceManager.createProject(name, template, subdir, mode)
                 .onSuccess { workspace ->
                     refreshProjects()
                     switchProject(workspace, openDefaultFile = true)
@@ -500,7 +540,13 @@ class IdeWorkspaceViewModel(
                     _uiState.update { state ->
                         state.copy(
                             openTabs = state.openTabs.map {
-                                if (it.tabId == tab.tabId) it.copy(content = freshText, savedContent = freshText) else it
+                                if (it.tabId == tab.tabId) {
+                                    it.copy(
+                                        content = freshText,
+                                        savedContent = freshText,
+                                        reloadRevision = it.reloadRevision + 1
+                                    )
+                                } else it
                             }
                         )
                     }

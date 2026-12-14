@@ -1,10 +1,13 @@
 package com.example.feature.editor
 
 import android.annotation.SuppressLint
-import android.graphics.Color as AndroidColor
 import android.os.Handler
 import android.os.Looper
+import android.view.ViewGroup
+import android.webkit.ConsoleMessage
 import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -36,6 +39,8 @@ import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FindReplace
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -102,6 +107,13 @@ class CodeMirrorController {
     internal var webView: WebView? = null
     internal var isReady: Boolean = false
     internal var lastLoadedTabId: String? = null
+    internal var lastReloadRevision: Int = -1
+
+    fun resetSession() {
+        isReady = false
+        lastLoadedTabId = null
+        lastReloadRevision = -1
+    }
 
     fun undo() {
         webView?.evaluateJavascript("window.JCodeEditor && window.JCodeEditor.undo();", null)
@@ -150,6 +162,10 @@ class CodeMirrorController {
     fun closeTab(tabId: String) {
         val q = JSONObject.quote(tabId)
         webView?.evaluateJavascript("window.JCodeEditor && window.JCodeEditor.closeTab($q);", null)
+        if (lastLoadedTabId == tabId) {
+            lastLoadedTabId = null
+            lastReloadRevision = -1
+        }
     }
 }
 
@@ -167,12 +183,14 @@ fun CodeMirrorEditorView(
 ) {
     val context = LocalContext.current
     var editorReady by remember { mutableStateOf(false) }
+    var editorError by remember { mutableStateOf<String?>(null) }
     val bgColor = LocalJCodeColors.current.editorBackground.toArgb()
 
     val bridge = remember {
         CodeMirrorBridge(
             onReadyCallback = {
                 editorReady = true
+                editorError = null
                 controller.isReady = true
             },
             onContentChangedCallback = onContentChanged,
@@ -189,7 +207,13 @@ fun CodeMirrorEditorView(
 
     val webView = remember(context) {
         WebView(context).apply {
-            setBackgroundColor(AndroidColor.TRANSPARENT)
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            isFocusable = true
+            isFocusableInTouchMode = true
+            setBackgroundColor(bgColor)
             this.settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -202,12 +226,63 @@ fun CodeMirrorEditorView(
                 cacheMode = WebSettings.LOAD_NO_CACHE
             }
             addJavascriptInterface(bridge, "JCodeBridge")
+            webChromeClient = object : WebChromeClient() {
+                override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                    if (consoleMessage?.messageLevel() == ConsoleMessage.MessageLevel.ERROR && !editorReady) {
+                        editorError = consoleMessage.message() ?: "Editor script error"
+                    }
+                    return super.onConsoleMessage(consoleMessage)
+                }
+            }
             webViewClient = object : WebViewClient() {
                 override fun shouldInterceptRequest(
                     view: WebView,
                     request: WebResourceRequest
                 ): WebResourceResponse? {
-                    return assetLoader.shouldInterceptRequest(request.url)
+                    val response = assetLoader.shouldInterceptRequest(request.url) ?: return null
+                    val path = request.url.path.orEmpty().lowercase()
+                    when {
+                        path.endsWith(".js") -> {
+                            response.mimeType = "application/javascript"
+                            response.encoding = "UTF-8"
+                        }
+                        path.endsWith(".html") -> {
+                            response.mimeType = "text/html"
+                            response.encoding = "UTF-8"
+                        }
+                        path.endsWith(".css") -> {
+                            response.mimeType = "text/css"
+                            response.encoding = "UTF-8"
+                        }
+                    }
+                    return response
+                }
+
+                override fun onPageFinished(view: WebView, url: String?) {
+                    super.onPageFinished(view, url)
+                    view.evaluateJavascript("Boolean(window.JCodeEditor)") { raw ->
+                        if (raw == "true") {
+                            editorReady = true
+                            editorError = null
+                            controller.isReady = true
+                            view.evaluateJavascript(
+                                "window.JCodeEditor && window.JCodeEditor.requestMeasure && window.JCodeEditor.requestMeasure();",
+                                null
+                            )
+                        } else if (editorError == null) {
+                            editorError = "CodeMirror engine did not initialize."
+                        }
+                    }
+                }
+
+                override fun onReceivedError(
+                    view: WebView,
+                    request: WebResourceRequest,
+                    error: WebResourceError
+                ) {
+                    if (request.isForMainFrame) {
+                        editorError = error.description?.toString() ?: "Failed to load editor view."
+                    }
                 }
 
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
@@ -222,6 +297,8 @@ fun CodeMirrorEditorView(
         controller.webView = webView
         onDispose {
             controller.webView = null
+            controller.resetSession()
+            webView.stopLoading()
             webView.removeJavascriptInterface("JCodeBridge")
             webView.destroy()
         }
@@ -258,10 +335,13 @@ fun CodeMirrorEditorView(
         webView.evaluateJavascript("window.JCodeEditor && window.JCodeEditor.applyConfig($cfg);", null)
     }
 
-    LaunchedEffect(editorReady, activeTab?.tabId) {
+    LaunchedEffect(editorReady, activeTab?.tabId, activeTab?.reloadRevision) {
         if (!editorReady || activeTab == null) return@LaunchedEffect
-        if (controller.lastLoadedTabId != activeTab.tabId) {
+        val needsLoad = controller.lastLoadedTabId != activeTab.tabId ||
+            controller.lastReloadRevision != activeTab.reloadRevision
+        if (needsLoad) {
             controller.lastLoadedTabId = activeTab.tabId
+            controller.lastReloadRevision = activeTab.reloadRevision
             val idQ = JSONObject.quote(activeTab.tabId)
             val docQ = JSONObject.quote(activeTab.content)
             val langQ = JSONObject.quote(activeTab.languageId)
@@ -272,12 +352,65 @@ fun CodeMirrorEditorView(
         }
     }
 
-    AndroidView(
-        factory = { webView },
-        modifier = modifier
-            .fillMaxSize()
-            .testTag("codemirror_webview")
-    )
+    Box(modifier = modifier.fillMaxSize()) {
+        AndroidView(
+            factory = { webView },
+            update = { view ->
+                if (view.layoutParams == null ||
+                    view.layoutParams.width != ViewGroup.LayoutParams.MATCH_PARENT ||
+                    view.layoutParams.height != ViewGroup.LayoutParams.MATCH_PARENT
+                ) {
+                    view.layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                }
+                if (editorReady) {
+                    view.evaluateJavascript(
+                        "window.JCodeEditor && window.JCodeEditor.requestMeasure && window.JCodeEditor.requestMeasure();",
+                        null
+                    )
+                }
+            },
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("codemirror_webview")
+        )
+
+        if (editorError != null) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(20.dp),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("Editor Error", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.error)
+                    Text(editorError.orEmpty(), style = MaterialTheme.typography.bodySmall)
+                    Button(onClick = {
+                        editorError = null
+                        editorReady = false
+                        controller.resetSession()
+                        webView.loadUrl("https://appassets.androidplatform.net/assets/editor/index.html")
+                    }) {
+                        Text("Reload Editor")
+                    }
+                }
+            }
+        } else if (!editorReady) {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(28.dp))
+            }
+        }
+    }
 }
 
 @Composable

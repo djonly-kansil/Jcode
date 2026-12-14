@@ -37,7 +37,11 @@ data class LspServerConfig(
     val serverCommand: String,
     val isEnabled: Boolean = false,
     val installStatus: LspInstallStatus = LspInstallStatus.NOT_INSTALLED,
-    val notes: String = ""
+    val notes: String = "",
+    val blockerReasonEn: String = "",
+    val blockerReasonId: String = "",
+    val setupStepsEn: String = "",
+    val setupStepsId: String = ""
 )
 
 data class LspDiagnostic(

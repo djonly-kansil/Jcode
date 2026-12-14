@@ -84,6 +84,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.core.common.CodeLanguage
+import com.example.core.common.LocalAppStrings
 import com.example.core.model.EditorTab
 import com.example.core.model.FileNode
 import com.example.core.model.GitStatusSnapshot
@@ -93,6 +94,7 @@ import com.example.core.model.LspInstallStatus
 import com.example.core.model.LspServerConfig
 import com.example.core.model.ProjectWorkspace
 import com.example.core.model.TerminalLineKind
+import com.example.core.model.WorkspaceStorageMode
 import com.example.feature.editor.CodeMirrorController
 import com.example.feature.editor.CodeMirrorEditorView
 import com.example.feature.editor.EditorTabStrip
@@ -148,8 +150,10 @@ fun IdeWorkspaceScreen(
     onNavigateSettings: () -> Unit,
     onNavigateBackup: () -> Unit,
     onNavigateLspManager: () -> Unit,
-    onNavigateLinuxModule: () -> Unit
+    onNavigateLinuxModule: () -> Unit,
+    onOpenWorkspacePicker: () -> Unit
 ) {
+    val strings = LocalAppStrings.current
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val cmController = remember { CodeMirrorController() }
@@ -176,6 +180,10 @@ fun IdeWorkspaceScreen(
                 scope.launch { drawerState.close() }
             },
             onOpenSafFolderPicker = onOpenSafFolderPicker,
+            onOpenWorkspacePicker = {
+                scope.launch { drawerState.close() }
+                onOpenWorkspacePicker()
+            },
             onImportSafToInternal = onImportSafToInternal,
             onToggleFolder = onToggleFolder,
             onOpenFile = { node ->
@@ -216,7 +224,7 @@ fun IdeWorkspaceScreen(
                                     onClick = { scope.launch { drawerState.open() } },
                                     modifier = Modifier.testTag("open_explorer_btn")
                                 ) {
-                                    Icon(Icons.Default.Menu, contentDescription = "Open project explorer")
+                                    Icon(Icons.Default.Menu, contentDescription = strings.openProjectExplorer)
                                 }
                             }
                         },
@@ -229,16 +237,16 @@ fun IdeWorkspaceScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = if (gitStatus.isGitRepo) {
-                                        "branch: ${gitStatus.currentBranch}"
-                                    } else if (uiState.activeProject?.isExternalSaf == true) {
-                                        "SAF workspace"
-                                    } else {
-                                        "Local workspace"
+                                    text = when {
+                                        gitStatus.isGitRepo -> "${strings.branchPrefix}: ${gitStatus.currentBranch}"
+                                        uiState.activeProject?.storageMode == WorkspaceStorageMode.EXTERNAL_SAF -> strings.workspaceSafLabel
+                                        uiState.activeProject?.storageMode == WorkspaceStorageMode.EXTERNAL_APP_DATA -> strings.workspaceAndroidDataLabel
+                                        else -> strings.workspaceInternalLabel
                                     },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         },
@@ -251,7 +259,7 @@ fun IdeWorkspaceScreen(
                             ) {
                                 Icon(
                                     Icons.Default.Save,
-                                    contentDescription = "Save file",
+                                    contentDescription = strings.saveFile,
                                     tint = if (activeDirty) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
@@ -259,7 +267,7 @@ fun IdeWorkspaceScreen(
                                 onClick = onNavigatePreview,
                                 modifier = Modifier.testTag("open_preview_btn")
                             ) {
-                                Icon(Icons.Default.PlayArrow, contentDescription = "Web Preview")
+                                Icon(Icons.Default.PlayArrow, contentDescription = strings.webPreview)
                             }
                             IconButton(
                                 onClick = onNavigateSourceControl,
@@ -274,7 +282,7 @@ fun IdeWorkspaceScreen(
                                         }
                                     }
                                 ) {
-                                    Icon(Icons.Default.AccountTree, contentDescription = "Source Control")
+                                    Icon(Icons.Default.AccountTree, contentDescription = strings.sourceControl)
                                 }
                             }
                             IconButton(
@@ -283,7 +291,7 @@ fun IdeWorkspaceScreen(
                             ) {
                                 Icon(
                                     Icons.Default.Terminal,
-                                    contentDescription = "Toggle bottom panel",
+                                    contentDescription = strings.toggleBottomPanel,
                                     tint = if (uiState.isBottomPanelOpen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
@@ -292,37 +300,45 @@ fun IdeWorkspaceScreen(
                                     onClick = { overflowOpen = true },
                                     modifier = Modifier.testTag("workspace_more_btn")
                                 ) {
-                                    Icon(Icons.Default.MoreVert, contentDescription = "More options")
+                                    Icon(Icons.Default.MoreVert, contentDescription = strings.moreOptions)
                                 }
                                 DropdownMenu(expanded = overflowOpen, onDismissRequest = { overflowOpen = false }) {
                                     DropdownMenuItem(
                                         leadingIcon = { Icon(Icons.Default.Storage, contentDescription = null) },
-                                        text = { Text("Repository Manager") },
+                                        text = { Text(strings.repositoryManager) },
                                         onClick = { overflowOpen = false; onNavigateRepositories() }
                                     )
                                     DropdownMenuItem(
                                         leadingIcon = { Icon(Icons.Default.Key, contentDescription = null) },
-                                        text = { Text("Git Accounts & Credentials") },
+                                        text = { Text(strings.gitAccountsCredentials) },
                                         onClick = { overflowOpen = false; onNavigateGitAccounts() }
                                     )
                                     DropdownMenuItem(
                                         leadingIcon = { Icon(Icons.Default.Backup, contentDescription = null) },
-                                        text = { Text("Backup & Restore") },
+                                        text = { Text(strings.backupRestore) },
                                         onClick = { overflowOpen = false; onNavigateBackup() }
                                     )
                                     DropdownMenuItem(
                                         leadingIcon = { Icon(Icons.Default.Code, contentDescription = null) },
-                                        text = { Text("Language Services (LSP)") },
+                                        text = { Text(strings.languageServicesLsp) },
                                         onClick = { overflowOpen = false; onNavigateLspManager() }
                                     )
                                     DropdownMenuItem(
                                         leadingIcon = { Icon(Icons.Default.Terminal, contentDescription = null) },
-                                        text = { Text("Optional Linux Runtime") },
+                                        text = { Text(strings.optionalLinuxRuntime) },
                                         onClick = { overflowOpen = false; onNavigateLinuxModule() }
+                                    )
+                                    HorizontalDivider()
+                                    DropdownMenuItem(
+                                        leadingIcon = { Icon(Icons.Default.FolderOpen, contentDescription = null) },
+                                        text = { Text(strings.switchWorkspace) },
+                                        modifier = Modifier.testTag("menu_choose_workspace"),
+                                        onClick = { overflowOpen = false; onOpenWorkspacePicker() }
                                     )
                                     DropdownMenuItem(
                                         leadingIcon = { Icon(Icons.Default.Settings, contentDescription = null) },
-                                        text = { Text("Settings") },
+                                        text = { Text(strings.settings) },
+                                        modifier = Modifier.testTag("menu_settings"),
                                         onClick = { overflowOpen = false; onNavigateSettings() }
                                     )
                                 }
@@ -358,7 +374,7 @@ fun IdeWorkspaceScreen(
                                         modifier = Modifier.weight(1f)
                                     )
                                     IconButton(onClick = onClearBanners, modifier = Modifier.size(28.dp)) {
-                                        Icon(Icons.Default.Close, contentDescription = "Dismiss", modifier = Modifier.size(16.dp))
+                                        Icon(Icons.Default.Close, contentDescription = strings.dismiss, modifier = Modifier.size(16.dp))
                                     }
                                 }
                             }
@@ -474,8 +490,8 @@ fun IdeWorkspaceScreen(
     tabPendingClose?.let { dirtyTab ->
         AlertDialog(
             onDismissRequest = { tabPendingClose = null },
-            title = { Text("Unsaved changes in ${dirtyTab.fileName}") },
-            text = { Text("Do you want to save before closing this tab?") },
+            title = { Text("${strings.unsavedChangesTitle}: ${dirtyTab.fileName}") },
+            text = { Text(strings.unsavedChangesPrompt) },
             confirmButton = {
                 TextButton(onClick = {
                     onSaveActiveTab()
@@ -483,7 +499,7 @@ fun IdeWorkspaceScreen(
                     onCloseTabConfirmed(dirtyTab.tabId)
                     tabPendingClose = null
                 }) {
-                    Text("Save & Close")
+                    Text(strings.saveAndClose)
                 }
             },
             dismissButton = {
@@ -493,10 +509,10 @@ fun IdeWorkspaceScreen(
                         onCloseTabConfirmed(dirtyTab.tabId)
                         tabPendingClose = null
                     }) {
-                        Text("Discard", color = MaterialTheme.colorScheme.error)
+                        Text(strings.discard, color = MaterialTheme.colorScheme.error)
                     }
                     TextButton(onClick = { tabPendingClose = null }) {
-                        Text("Cancel")
+                        Text(strings.cancel)
                     }
                 }
             }
@@ -510,6 +526,7 @@ private fun EditorStatusBar(
     bottomPanelOpen: Boolean,
     onToggleBottom: () -> Unit
 ) {
+    val strings = LocalAppStrings.current
     val lang = CodeLanguage.fromFileName(tab.fileName)
     Surface(
         color = LocalJCodeColors.current.statusBarBackground,
@@ -535,7 +552,7 @@ private fun EditorStatusBar(
                     color = MaterialTheme.colorScheme.primary
                 )
                 Text(
-                    text = if (bottomPanelOpen) "Hide Panel" else "Terminal",
+                    text = if (bottomPanelOpen) strings.hidePanel else strings.terminalTab,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier
@@ -555,6 +572,7 @@ private fun EmptyEditorWelcomeState(
     onOpenSourceControl: () -> Unit,
     onOpenRepositories: () -> Unit
 ) {
+    val strings = LocalAppStrings.current
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -575,7 +593,7 @@ private fun EmptyEditorWelcomeState(
         )
         Spacer(modifier = Modifier.height(6.dp))
         Text(
-            text = "Open a file from the Project Explorer, inspect Git changes, or clone a repository.",
+            text = strings.emptyWorkspaceBody,
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -583,17 +601,17 @@ private fun EmptyEditorWelcomeState(
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             AssistChip(
                 onClick = onOpenExplorer,
-                label = { Text("Explorer") },
+                label = { Text(strings.explorerLabel) },
                 leadingIcon = { Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp)) }
             )
             AssistChip(
                 onClick = onOpenSourceControl,
-                label = { Text("Git") },
+                label = { Text(strings.gitLabel) },
                 leadingIcon = { Icon(Icons.Default.AccountTree, contentDescription = null, modifier = Modifier.size(16.dp)) }
             )
             AssistChip(
                 onClick = onOpenRepositories,
-                label = { Text("Clone") },
+                label = { Text(strings.cloneLabel) },
                 leadingIcon = { Icon(Icons.Default.Storage, contentDescription = null, modifier = Modifier.size(16.dp)) }
             )
         }
@@ -612,6 +630,7 @@ private fun CollapsibleBottomPanel(
     onClearConsole: () -> Unit,
     onOpenLspManager: () -> Unit
 ) {
+    val strings = LocalAppStrings.current
     var commandText by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
 
@@ -639,15 +658,20 @@ private fun CollapsibleBottomPanel(
                     modifier = Modifier.weight(1f)
                 ) {
                     BottomPanelTab.entries.forEach { tab ->
+                        val tabTitle = when (tab) {
+                            BottomPanelTab.TERMINAL -> strings.terminalTab
+                            BottomPanelTab.CONSOLE -> strings.consoleTab
+                            BottomPanelTab.PROBLEMS -> strings.problemsTab
+                        }
                         Tab(
                             selected = uiState.activeBottomTab == tab,
                             onClick = { onSelectTab(tab) },
-                            text = { Text(tab.title, maxLines = 1) }
+                            text = { Text(tabTitle, maxLines = 1) }
                         )
                     }
                 }
                 IconButton(onClick = onClose, modifier = Modifier.minimumInteractiveComponentSize()) {
-                    Icon(Icons.Default.Close, contentDescription = "Close bottom panel")
+                    Icon(Icons.Default.Close, contentDescription = strings.hidePanel)
                 }
             }
 
@@ -718,7 +742,7 @@ private fun CollapsibleBottomPanel(
                         OutlinedTextField(
                             value = commandText,
                             onValueChange = { commandText = it },
-                            placeholder = { Text("Enter command (e.g. git status, ls, help)...") },
+                            placeholder = { Text(strings.terminalPlaceholder) },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                             keyboardActions = KeyboardActions(onSend = {
@@ -739,7 +763,7 @@ private fun CollapsibleBottomPanel(
                             },
                             modifier = Modifier.minimumInteractiveComponentSize().testTag("terminal_send_btn")
                         ) {
-                            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Run command")
+                            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = strings.runCommand)
                         }
                     }
                 }
@@ -750,8 +774,8 @@ private fun CollapsibleBottomPanel(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Web Preview Console", style = MaterialTheme.typography.labelLarge)
-                        TextButton(onClick = onClearConsole) { Text("Clear") }
+                        Text(strings.consoleTab, style = MaterialTheme.typography.labelLarge)
+                        TextButton(onClick = onClearConsole) { Text(strings.discard) }
                     }
                     LazyColumn(
                         modifier = Modifier
@@ -787,16 +811,16 @@ private fun CollapsibleBottomPanel(
                     Column(modifier = Modifier.fillMaxSize().padding(14.dp)) {
                         Text(
                             text = if (activeLspCount == 0) {
-                                "No optional Language Server installed or enabled. Basic local syntax & snippets are active in CodeMirror."
+                                strings.noLspProblemsMessage
                             } else {
-                                "$activeLspCount Language Server(s) active. Zero diagnostics reported."
+                                "$activeLspCount ${strings.activeLspProblemsMessage}"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         TextButton(onClick = onOpenLspManager) {
-                            Text("Open Language Services Manager")
+                            Text(strings.openLspManager)
                         }
                     }
                 }

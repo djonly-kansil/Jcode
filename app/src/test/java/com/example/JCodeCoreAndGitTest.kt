@@ -2,10 +2,13 @@ package com.example
 
 import com.example.core.common.CodeLanguage
 import com.example.core.common.TokenRedactor
+import com.example.core.common.stringsFor
+import com.example.core.model.AppLanguage
 import com.example.core.model.EditorTab
 import com.example.core.model.GitAccount
 import com.example.core.model.GitFileChangeKind
 import com.example.core.model.GitProvider
+import com.example.core.model.WorkspaceStorageMode
 import com.example.git.JGitEngine
 import com.example.network.GitProviderClient
 import com.example.security.CredentialCipher
@@ -257,5 +260,45 @@ class JCodeCoreAndGitTest {
             tempFolder.newFolder("safeDest")
         )
         assertTrue(evilResult.isFailure)
+    }
+
+    @Test
+    fun `internal and external android data workspaces and bilingual strings work`() = runTest {
+        val internalDir = tempFolder.newFolder("internalFiles")
+        val externalAppDataDir = tempFolder.newFolder("externalAndroidDataFiles")
+        val manager = InternalWorkspaceManager(internalDir, externalAppDataDir)
+
+        assertTrue(manager.isExternalAppDataAvailable())
+
+        val internalStarter = manager.ensureStarterProject(mode = WorkspaceStorageMode.INTERNAL)
+        val externalStarter = manager.ensureStarterProject(mode = WorkspaceStorageMode.EXTERNAL_APP_DATA)
+
+        assertEquals(WorkspaceStorageMode.INTERNAL, internalStarter.storageMode)
+        assertEquals(WorkspaceStorageMode.EXTERNAL_APP_DATA, externalStarter.storageMode)
+        assertTrue(File(externalStarter.rootPathOrUri, "index.html").exists())
+        assertTrue(externalStarter.rootPathOrUri.startsWith(externalAppDataDir.absolutePath))
+
+        val customExternal = manager.createProject(
+            name = "app-ext",
+            template = InternalWorkspaceManager.ProjectTemplate.WEB_STARTER,
+            mode = WorkspaceStorageMode.EXTERNAL_APP_DATA
+        ).getOrThrow()
+        assertEquals(WorkspaceStorageMode.EXTERNAL_APP_DATA, customExternal.storageMode)
+
+        val allProjects = manager.listProjects()
+        assertEquals(3, allProjects.size)
+        assertEquals(1, manager.listProjects(mode = WorkspaceStorageMode.INTERNAL).size)
+        assertEquals(2, manager.listProjects(mode = WorkspaceStorageMode.EXTERNAL_APP_DATA).size)
+
+        // Confinement rejects traversal in external Android/data workspace too
+        assertTrue(manager.readFileText(customExternal.rootPathOrUri, "${customExternal.rootPathOrUri}/../../secret").isFailure)
+
+        // Bilingual string bundles are distinct and complete
+        val idStrings = stringsFor(AppLanguage.INDONESIAN)
+        val enStrings = stringsFor(AppLanguage.ENGLISH)
+        assertEquals("Bahasa Indonesia", idStrings.languageName)
+        assertEquals("English", enStrings.languageName)
+        assertEquals("Pilih Workspace", idStrings.switchWorkspace)
+        assertEquals("Choose Workspace", enStrings.switchWorkspace)
     }
 }

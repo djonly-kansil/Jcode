@@ -4,13 +4,27 @@ import com.example.ui.theme.AppThemeMode
 import kotlinx.serialization.Serializable
 
 @Serializable
+enum class AppLanguage(val code: String, val displayLabel: String) {
+    INDONESIAN("id", "Bahasa Indonesia"),
+    ENGLISH("en", "English")
+}
+
+@Serializable
+enum class WorkspaceStorageMode {
+    INTERNAL,
+    EXTERNAL_APP_DATA,
+    EXTERNAL_SAF
+}
+
+@Serializable
 data class ProjectWorkspace(
     val id: String,
     val name: String,
     val rootPathOrUri: String,
     val isExternalSaf: Boolean = false,
     val isGitRepo: Boolean = false,
-    val lastOpenedMillis: Long = System.currentTimeMillis()
+    val lastOpenedMillis: Long = System.currentTimeMillis(),
+    val storageMode: WorkspaceStorageMode = if (isExternalSaf) WorkspaceStorageMode.EXTERNAL_SAF else WorkspaceStorageMode.INTERNAL
 )
 
 enum class GitFileChangeKind {
@@ -46,13 +60,15 @@ data class EditorTab(
     val isReadOnly: Boolean = false,
     val cursorLine: Int = 1,
     val cursorColumn: Int = 1,
-    val selectionLength: Int = 0
+    val selectionLength: Int = 0,
+    val reloadRevision: Int = 0
 ) {
     val isDirty: Boolean get() = content != savedContent
 }
 
 @Serializable
 data class IdeSettings(
+    val appLanguage: AppLanguage = AppLanguage.ENGLISH,
     val themeMode: AppThemeMode = AppThemeMode.DARK,
     val useDynamicColors: Boolean = false,
     val fontSizeSp: Int = 14,
@@ -64,6 +80,7 @@ data class IdeSettings(
     val autoSaveEnabled: Boolean = false,
     val autoCloseBrackets: Boolean = true,
     val autocompleteEnabled: Boolean = true,
+    val workspaceStorageMode: WorkspaceStorageMode = WorkspaceStorageMode.INTERNAL,
     val defaultWorkspaceSubdir: String = "workspaces",
     val previewJavaScriptEnabled: Boolean = true,
     val previewAutoReloadOnSave: Boolean = true,

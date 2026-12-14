@@ -2,27 +2,58 @@ package com.example.storage
 
 import com.example.core.model.FileNode
 import com.example.core.model.ProjectWorkspace
+import com.example.core.model.WorkspaceStorageMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 
 class InternalWorkspaceManager(
-    private val appFilesDir: File
+    private val appFilesDir: File,
+    private val externalAppFilesDir: File? = null
 ) {
-    fun getWorkspacesRoot(subdir: String = "workspaces"): File {
+    fun isExternalAppDataAvailable(): Boolean = externalAppFilesDir != null
+
+    fun getWorkspacesRoot(
+        subdir: String = "workspaces",
+        mode: WorkspaceStorageMode = WorkspaceStorageMode.INTERNAL
+    ): File {
         val cleanSubdir = subdir.trim().ifBlank { "workspaces" }
             .replace("..", "")
             .trim('/')
             .ifBlank { "workspaces" }
-        return File(appFilesDir, cleanSubdir).apply {
+        val baseDir = if (mode == WorkspaceStorageMode.EXTERNAL_APP_DATA && externalAppFilesDir != null) {
+            externalAppFilesDir
+        } else {
+            appFilesDir
+        }
+        return File(baseDir, cleanSubdir).apply {
             if (!exists()) mkdirs()
         }
     }
 
-    suspend fun ensureStarterProject(subdir: String = "workspaces"): ProjectWorkspace =
+    fun getDisplayPath(
+        subdir: String = "workspaces",
+        mode: WorkspaceStorageMode = WorkspaceStorageMode.INTERNAL
+    ): String {
+        val cleanSubdir = subdir.trim().ifBlank { "workspaces" }.replace("..", "").trim('/').ifBlank { "workspaces" }
+        return if (mode == WorkspaceStorageMode.EXTERNAL_APP_DATA) {
+            externalAppFilesDir?.let { File(it, cleanSubdir).absolutePath }
+                ?: "Android/data/<package>/files/$cleanSubdir (unavailable)"
+        } else {
+            File(appFilesDir, cleanSubdir).absolutePath
+        }
+    }
+
+    suspend fun ensureStarterProject(
+        subdir: String = "workspaces",
+        mode: WorkspaceStorageMode = WorkspaceStorageMode.INTERNAL
+    ): ProjectWorkspace =
         withContext(Dispatchers.IO) {
-            val root = getWorkspacesRoot(subdir)
+            if (mode == WorkspaceStorageMode.EXTERNAL_APP_DATA && externalAppFilesDir == null) {
+                error("External Android/data directory is unavailable.")
+            }
+            val root = getWorkspacesRoot(subdir, mode)
             val existing = root.listFiles()?.filter { it.isDirectory }?.sortedBy { it.name.lowercase() }.orEmpty()
             if (existing.isNotEmpty()) {
                 val first = existing.first()
@@ -31,20 +62,25 @@ class InternalWorkspaceManager(
                     name = first.name,
                     rootPathOrUri = first.absolutePath,
                     isExternalSaf = false,
-                    isGitRepo = File(first, ".git").exists()
+                    isGitRepo = File(first, ".git").exists(),
+                    storageMode = mode
                 )
             }
-            createStarterWebProject(root, "starter-web-app")
+            createStarterWebProject(root, "starter-web-app", mode)
         }
 
     suspend fun createProject(
         name: String,
         template: ProjectTemplate = ProjectTemplate.WEB_STARTER,
-        subdir: String = "workspaces"
+        subdir: String = "workspaces",
+        mode: WorkspaceStorageMode = WorkspaceStorageMode.INTERNAL
     ): Result<ProjectWorkspace> = withContext(Dispatchers.IO) {
         runCatching {
+            if (mode == WorkspaceStorageMode.EXTERNAL_APP_DATA) {
+                require(externalAppFilesDir != null) { "External Android/data directory is unavailable." }
+            }
             val safeName = sanitizeName(name)
-            val root = getWorkspacesRoot(subdir)
+            val root = getWorkspacesRoot(subdir, mode)
             val target = resolveConfined(root, safeName)
             require(!target.exists()) { "Project '$safeName' already exists." }
             target.mkdirs()
@@ -59,27 +95,43 @@ class InternalWorkspaceManager(
                 name = target.name,
                 rootPathOrUri = target.absolutePath,
                 isExternalSaf = false,
-                isGitRepo = false
+                isGitRepo = false,
+                storageMode = mode
             )
         }
     }
 
-    suspend fun listProjects(subdir: String = "workspaces"): List<ProjectWorkspace> =
+    suspend fun listProjects(
+        subdir: String = "workspaces",
+        mode: WorkspaceStorageMode? = null
+    ): List<ProjectWorkspace> =
         withContext(Dispatchers.IO) {
-            val root = getWorkspacesRoot(subdir)
-            root.listFiles()
-                ?.filter { it.isDirectory }
-                ?.sortedByDescending { it.lastModified() }
-                ?.map { dir ->
-                    ProjectWorkspace(
-                        id = dir.absolutePath,
-                        name = dir.name,
-                        rootPathOrUri = dir.absolutePath,
-                        isExternalSaf = false,
-                        isGitRepo = File(dir, ".git").exists(),
-                        lastOpenedMillis = dir.lastModified()
-                    )
-                }.orEmpty()
+            val modesToScan = when {
+                mode != null -> listOf(mode)
+                externalAppFilesDir != null -> listOf(WorkspaceStorageMode.INTERNAL, WorkspaceStorageMode.EXTERNAL_APP_DATA)
+                else -> listOf(WorkspaceStorageMode.INTERNAL)
+            }
+            modesToScan.flatMap { scanMode ->
+                if (scanMode == WorkspaceStorageMode.EXTERNAL_APP_DATA && externalAppFilesDir == null) {
+                    emptyList()
+                } else {
+                    val root = getWorkspacesRoot(subdir, scanMode)
+                    root.listFiles()
+                        ?.filter { it.isDirectory }
+                        ?.sortedByDescending { it.lastModified() }
+                        ?.map { dir ->
+                            ProjectWorkspace(
+                                id = dir.absolutePath,
+                                name = dir.name,
+                                rootPathOrUri = dir.absolutePath,
+                                isExternalSaf = false,
+                                isGitRepo = File(dir, ".git").exists(),
+                                lastOpenedMillis = dir.lastModified(),
+                                storageMode = scanMode
+                            )
+                        }.orEmpty()
+                }
+            }
         }
 
     suspend fun listChildren(
@@ -307,7 +359,11 @@ class InternalWorkspaceManager(
         return target.relativeToOrNull(root)?.invariantSeparatorsPath ?: target.name
     }
 
-    private fun createStarterWebProject(root: File, name: String): ProjectWorkspace {
+    private fun createStarterWebProject(
+        root: File,
+        name: String,
+        mode: WorkspaceStorageMode
+    ): ProjectWorkspace {
         val dir = resolveConfined(root, name)
         dir.mkdirs()
         seedWebStarterFiles(dir, name)
@@ -316,7 +372,8 @@ class InternalWorkspaceManager(
             name = dir.name,
             rootPathOrUri = dir.absolutePath,
             isExternalSaf = false,
-            isGitRepo = false
+            isGitRepo = false,
+            storageMode = mode
         )
     }
 

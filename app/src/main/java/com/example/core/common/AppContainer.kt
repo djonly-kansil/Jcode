@@ -18,7 +18,10 @@ class AppContainer(context: Context) {
     private val appContext = context.applicationContext
 
     val settingsRepository = SettingsRepository(appContext)
-    val internalWorkspaceManager = InternalWorkspaceManager(appContext.filesDir)
+    val internalWorkspaceManager = InternalWorkspaceManager(
+        appFilesDir = appContext.filesDir,
+        externalAppFilesDir = appContext.getExternalFilesDir(null)
+    )
     val safWorkspaceManager = SafWorkspaceManager(appContext)
     val zipBackupManager = ZipBackupManager()
 

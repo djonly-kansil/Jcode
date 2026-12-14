@@ -50,4 +50,23 @@ class ExampleRobolectricTest {
         val statusOut = container.commandEngine.execute("git status", root, root, "Dev", "dev@jcode.local")
         assertTrue(statusOut.stdout.contains("On branch"))
     }
+
+    @Test
+    fun `lsp manager exposes blocker reasons and updates status on rescan`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val container = AppContainer(context)
+        val initialConfigs = container.lspManager.defaultCatalog
+        assertTrue(initialConfigs.all { it.blockerReasonEn.isNotBlank() && it.blockerReasonId.isNotBlank() })
+        assertTrue(initialConfigs.all { !container.lspManager.isBinaryPresent(it.languageId) })
+
+        // Attempting to enable a missing LSP server keeps it disabled
+        container.lspManager.toggleServer("typescript", true, initialConfigs)
+        assertEquals(0, container.lspManager.rescanServers())
+
+        // Placing a dummy module file in expected path allows rescanServers to detect it
+        val tsDir = File(container.lspManager.getServerDirectoryPath("typescript")).apply { mkdirs() }
+        File(tsDir, "server.js").writeText("// lsp stub")
+        assertEquals(1, container.lspManager.rescanServers())
+        assertTrue(container.lspManager.isBinaryPresent("typescript"))
+    }
 }

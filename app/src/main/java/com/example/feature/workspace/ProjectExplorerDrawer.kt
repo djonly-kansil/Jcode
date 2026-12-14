@@ -67,10 +67,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.core.common.CodeLanguage
+import com.example.core.common.LocalAppStrings
 import com.example.core.model.FileNode
 import com.example.core.model.GitFileChangeKind
 import com.example.core.model.GitStatusSnapshot
 import com.example.core.model.ProjectWorkspace
+import com.example.core.model.WorkspaceStorageMode
 import com.example.storage.InternalWorkspaceManager
 import com.example.ui.theme.LocalJCodeColors
 import java.io.File
@@ -83,6 +85,7 @@ fun ProjectExplorerDrawerContent(
     onSelectProject: (ProjectWorkspace) -> Unit,
     onCreateProject: (String, InternalWorkspaceManager.ProjectTemplate) -> Unit,
     onOpenSafFolderPicker: () -> Unit,
+    onOpenWorkspacePicker: () -> Unit,
     onImportSafToInternal: () -> Unit,
     onToggleFolder: (FileNode) -> Unit,
     onOpenFile: (FileNode) -> Unit,
@@ -99,6 +102,7 @@ fun ProjectExplorerDrawerContent(
     onRefresh: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val strings = LocalAppStrings.current
     var showProjectSwitcher by remember { mutableStateOf(false) }
     var showNewProjectDialog by remember { mutableStateOf(false) }
     var createFileTargetDir by remember { mutableStateOf<String?>(null) }
@@ -178,17 +182,20 @@ fun ProjectExplorerDrawerContent(
                     )
                     Text(
                         text = when {
-                            activeProject?.isExternalSaf == true -> "External SAF Folder"
+                            activeProject?.storageMode == WorkspaceStorageMode.EXTERNAL_SAF -> strings.workspaceSafLabel
+                            activeProject?.storageMode == WorkspaceStorageMode.EXTERNAL_APP_DATA -> strings.workspaceAndroidDataLabel
                             gitStatus.isGitRepo -> "Git (${gitStatus.currentBranch})"
-                            else -> "Internal Workspace"
+                            else -> strings.workspaceInternalLabel
                         },
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
                 Icon(
                     imageVector = if (showProjectSwitcher) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                    contentDescription = "Switch project"
+                    contentDescription = strings.switchWorkspace
                 )
             }
 
@@ -224,11 +231,26 @@ fun ProjectExplorerDrawerContent(
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(proj.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                                    if (proj.isExternalSaf) {
-                                        Text("External SAF", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    val storageTag = when (proj.storageMode) {
+                                        WorkspaceStorageMode.EXTERNAL_SAF -> strings.workspaceSafLabel
+                                        WorkspaceStorageMode.EXTERNAL_APP_DATA -> strings.workspaceAndroidDataLabel
+                                        WorkspaceStorageMode.INTERNAL -> strings.workspaceInternalLabel
                                     }
+                                    Text(storageTag, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        OutlinedButton(
+                            onClick = {
+                                showProjectSwitcher = false
+                                onOpenWorkspacePicker()
+                            },
+                            modifier = Modifier.fillMaxWidth().testTag("drawer_choose_workspace_btn")
+                        ) {
+                            Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(strings.switchWorkspace, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         Spacer(modifier = Modifier.height(6.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -238,7 +260,7 @@ fun ProjectExplorerDrawerContent(
                             ) {
                                 Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text("New", maxLines = 1)
+                                Text(strings.newProject, maxLines = 1)
                             }
                             OutlinedButton(
                                 onClick = onOpenSafFolderPicker,
@@ -246,7 +268,7 @@ fun ProjectExplorerDrawerContent(
                             ) {
                                 Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text("SAF Folder", maxLines = 1)
+                                Text(strings.safFolder, maxLines = 1)
                             }
                         }
                         if (activeProject?.isExternalSaf == true) {
@@ -255,7 +277,7 @@ fun ProjectExplorerDrawerContent(
                                 onClick = onImportSafToInternal,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text("Import SAF Folder to Internal Git Workspace")
+                                Text(strings.importSafToInternal)
                             }
                         }
                     }
@@ -268,12 +290,12 @@ fun ProjectExplorerDrawerContent(
             OutlinedTextField(
                 value = uiState.fileSearchQuery,
                 onValueChange = onSearchChange,
-                placeholder = { Text("Search files...") },
+                placeholder = { Text(strings.searchFilesHint) },
                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
                 trailingIcon = {
                     if (uiState.fileSearchQuery.isNotEmpty()) {
                         IconButton(onClick = { onSearchChange("") }) {
-                            Icon(Icons.Default.Close, contentDescription = "Clear search", modifier = Modifier.size(16.dp))
+                            Icon(Icons.Default.Close, contentDescription = strings.cancel, modifier = Modifier.size(16.dp))
                         }
                     }
                 },

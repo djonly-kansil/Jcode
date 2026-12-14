@@ -4,8 +4,12 @@ import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -14,6 +18,9 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import com.example.core.common.AppContainer
+import com.example.core.common.LocalAppStrings
+import com.example.core.common.stringsFor
+import com.example.core.model.WorkspaceStorageMode
 import com.example.feature.accounts.AccountsAndReposViewModel
 import com.example.feature.accounts.CloneRepositoryScreen
 import com.example.feature.accounts.GitAccountsScreen
@@ -33,6 +40,7 @@ import com.example.feature.settings.LspManagerScreen
 import com.example.feature.settings.SettingsScreen
 import com.example.feature.workspace.IdeWorkspaceScreen
 import com.example.feature.workspace.IdeWorkspaceViewModel
+import com.example.feature.workspace.WorkspaceStoragePickerDialog
 import com.example.ui.theme.JCodeTheme
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
@@ -76,6 +84,7 @@ fun JCodeRootApp(container: AppContainer) {
     val navController = rememberNavController()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    var showWorkspacePicker by remember { mutableStateOf(false) }
 
     val safFolderLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
@@ -88,6 +97,7 @@ fun JCodeRootApp(container: AppContainer) {
                 )
             }
             workspaceVm.attachSafWorkspace(treeUri)
+            navController.popBackStack(WorkspaceRoute, inclusive = false)
         }
     }
 
@@ -95,63 +105,69 @@ fun JCodeRootApp(container: AppContainer) {
         ?.takeIf { !it.isExternalSaf }
         ?.let { File(it.rootPathOrUri) }
 
+    val currentDirectStorageMode = settings.workspaceStorageMode.let {
+        if (it == WorkspaceStorageMode.EXTERNAL_SAF) WorkspaceStorageMode.INTERNAL else it
+    }
+
     JCodeTheme(
         themeMode = settings.themeMode,
         useDynamicColor = settings.useDynamicColors
     ) {
-        NavHost(
-            navController = navController,
-            startDestination = WorkspaceRoute
-        ) {
-            composable<WorkspaceRoute> {
-                IdeWorkspaceScreen(
-                    uiState = workspaceState,
-                    settings = settings,
-                    gitStatus = gitStatus,
-                    recentFiles = recentFiles,
-                    lspConfigs = lspConfigs,
-                    linuxState = linuxState,
-                    onSelectProject = workspaceVm::switchProject,
-                    onCreateProject = workspaceVm::createProject,
-                    onOpenSafFolderPicker = { safFolderLauncher.launch(null) },
-                    onImportSafToInternal = workspaceVm::importActiveSafToInternal,
-                    onToggleFolder = workspaceVm::toggleFolder,
-                    onOpenFile = workspaceVm::openFileNode,
-                    onOpenRecentPath = workspaceVm::openFileByPath,
-                    onCreateFile = workspaceVm::createFile,
-                    onCreateFolder = workspaceVm::createFolder,
-                    onRenameNode = workspaceVm::renameNode,
-                    onDeleteNodes = workspaceVm::deleteNodes,
-                    onSetClipboard = workspaceVm::setClipboard,
-                    onPasteInto = workspaceVm::pasteInto,
-                    onToggleMultiSelect = workspaceVm::toggleMultiSelectMode,
-                    onToggleNodeSelect = workspaceVm::toggleNodeSelection,
-                    onSearchChange = workspaceVm::updateFileSearch,
-                    onRefreshExplorer = workspaceVm::refreshExplorerTree,
-                    onSelectTab = workspaceVm::selectTab,
-                    onCloseTabConfirmed = workspaceVm::closeTab,
-                    onEditorContentChanged = workspaceVm::onEditorContentChanged,
-                    onEditorCursorChanged = workspaceVm::onEditorCursorChanged,
-                    onSaveActiveTab = workspaceVm::saveActiveTab,
-                    onToggleFindBar = workspaceVm::toggleFindBar,
-                    onUpdateFindParams = workspaceVm::updateFindParams,
-                    onToggleBottomPanel = workspaceVm::toggleBottomPanel,
-                    onRunTerminalCommand = workspaceVm::executeTerminalCommand,
-                    onClearPreviewConsole = workspaceVm::clearPreviewConsole,
-                    onClearBanners = workspaceVm::clearBanners,
-                    onNavigateSourceControl = {
-                        workspaceVm.refreshGitStatusDebounced(immediate = true)
-                        navController.navigate(SourceControlRoute)
-                    },
-                    onNavigateRepositories = { navController.navigate(RepositoryManagerRoute) },
-                    onNavigateGitAccounts = { navController.navigate(GitAccountsRoute) },
-                    onNavigatePreview = { navController.navigate(WebPreviewRoute) },
-                    onNavigateSettings = { navController.navigate(SettingsRoute) },
-                    onNavigateBackup = { navController.navigate(BackupRestoreRoute) },
-                    onNavigateLspManager = { navController.navigate(LspManagerRoute) },
-                    onNavigateLinuxModule = { navController.navigate(LinuxModuleRoute) }
-                )
-            }
+        CompositionLocalProvider(LocalAppStrings provides stringsFor(settings.appLanguage)) {
+            NavHost(
+                navController = navController,
+                startDestination = WorkspaceRoute
+            ) {
+                composable<WorkspaceRoute> {
+                    IdeWorkspaceScreen(
+                        uiState = workspaceState,
+                        settings = settings,
+                        gitStatus = gitStatus,
+                        recentFiles = recentFiles,
+                        lspConfigs = lspConfigs,
+                        linuxState = linuxState,
+                        onSelectProject = workspaceVm::switchProject,
+                        onCreateProject = workspaceVm::createProject,
+                        onOpenSafFolderPicker = { safFolderLauncher.launch(null) },
+                        onImportSafToInternal = workspaceVm::importActiveSafToInternal,
+                        onToggleFolder = workspaceVm::toggleFolder,
+                        onOpenFile = workspaceVm::openFileNode,
+                        onOpenRecentPath = workspaceVm::openFileByPath,
+                        onCreateFile = workspaceVm::createFile,
+                        onCreateFolder = workspaceVm::createFolder,
+                        onRenameNode = workspaceVm::renameNode,
+                        onDeleteNodes = workspaceVm::deleteNodes,
+                        onSetClipboard = workspaceVm::setClipboard,
+                        onPasteInto = workspaceVm::pasteInto,
+                        onToggleMultiSelect = workspaceVm::toggleMultiSelectMode,
+                        onToggleNodeSelect = workspaceVm::toggleNodeSelection,
+                        onSearchChange = workspaceVm::updateFileSearch,
+                        onRefreshExplorer = workspaceVm::refreshExplorerTree,
+                        onSelectTab = workspaceVm::selectTab,
+                        onCloseTabConfirmed = workspaceVm::closeTab,
+                        onEditorContentChanged = workspaceVm::onEditorContentChanged,
+                        onEditorCursorChanged = workspaceVm::onEditorCursorChanged,
+                        onSaveActiveTab = workspaceVm::saveActiveTab,
+                        onToggleFindBar = workspaceVm::toggleFindBar,
+                        onUpdateFindParams = workspaceVm::updateFindParams,
+                        onToggleBottomPanel = workspaceVm::toggleBottomPanel,
+                        onRunTerminalCommand = workspaceVm::executeTerminalCommand,
+                        onClearPreviewConsole = workspaceVm::clearPreviewConsole,
+                        onClearBanners = workspaceVm::clearBanners,
+                        onNavigateSourceControl = {
+                            workspaceVm.refreshGitStatusDebounced(immediate = true)
+                            navController.navigate(SourceControlRoute)
+                        },
+                        onNavigateRepositories = { navController.navigate(RepositoryManagerRoute) },
+                        onNavigateGitAccounts = { navController.navigate(GitAccountsRoute) },
+                        onNavigatePreview = { navController.navigate(WebPreviewRoute) },
+                        onNavigateSettings = { navController.navigate(SettingsRoute) },
+                        onNavigateBackup = { navController.navigate(BackupRestoreRoute) },
+                        onNavigateLspManager = { navController.navigate(LspManagerRoute) },
+                        onNavigateLinuxModule = { navController.navigate(LinuxModuleRoute) },
+                        onOpenWorkspacePicker = { showWorkspacePicker = true }
+                    )
+                }
 
             composable<SourceControlRoute> {
                 SourceControlScreen(
@@ -405,7 +421,10 @@ fun JCodeRootApp(container: AppContainer) {
                 CloneRepositoryScreen(
                     initialUrl = args.initialUrl,
                     initialAccountId = args.accountId,
-                    workspaceDirDisplay = container.internalWorkspaceManager.getWorkspacesRoot(settings.defaultWorkspaceSubdir).absolutePath,
+                    workspaceDirDisplay = container.internalWorkspaceManager.getWorkspacesRoot(
+                        settings.defaultWorkspaceSubdir,
+                        currentDirectStorageMode
+                    ).absolutePath,
                     accounts = accounts,
                     uiState = accountsUiState,
                     onBack = { navController.popBackStack() },
@@ -441,9 +460,11 @@ fun JCodeRootApp(container: AppContainer) {
             composable<SettingsRoute> {
                 SettingsScreen(
                     settings = settings,
+                    activeProject = workspaceState.activeProject,
                     onUpdateSettings = { transform ->
                         scope.launch { container.settingsRepository.updateSettings(transform) }
                     },
+                    onOpenWorkspacePicker = { showWorkspacePicker = true },
                     onNavigateAccounts = { navController.navigate(GitAccountsRoute) },
                     onNavigateLsp = { navController.navigate(LspManagerRoute) },
                     onNavigateLinux = { navController.navigate(LinuxModuleRoute) },
@@ -455,7 +476,10 @@ fun JCodeRootApp(container: AppContainer) {
             composable<BackupRestoreRoute> {
                 BackupRestoreScreen(
                     activeProject = workspaceState.activeProject,
-                    workspaceRootDir = container.internalWorkspaceManager.getWorkspacesRoot(settings.defaultWorkspaceSubdir),
+                    workspaceRootDir = container.internalWorkspaceManager.getWorkspacesRoot(
+                        settings.defaultWorkspaceSubdir,
+                        currentDirectStorageMode
+                    ),
                     zipBackupManager = container.zipBackupManager,
                     onProjectRestored = { restored ->
                         workspaceVm.refreshProjects()
@@ -468,7 +492,10 @@ fun JCodeRootApp(container: AppContainer) {
             composable<LspManagerRoute> {
                 LspManagerScreen(
                     configs = lspConfigs,
+                    appLanguage = settings.appLanguage,
                     storageUsedBytes = container.lspManager.getModuleStorageBytes(),
+                    getServerDirPath = container.lspManager::getServerDirectoryPath,
+                    onRescan = container.lspManager::rescanServers,
                     onToggleServer = { lang, enabled ->
                         scope.launch { container.lspManager.toggleServer(lang, enabled, lspConfigs) }
                     },
@@ -491,6 +518,30 @@ fun JCodeRootApp(container: AppContainer) {
                     onBack = { navController.popBackStack() }
                 )
             }
+        }
+
+            WorkspaceStoragePickerDialog(
+                visible = showWorkspacePicker,
+                activeProject = workspaceState.activeProject,
+                projects = workspaceState.projects,
+                internalDisplayPath = workspaceVm.getStorageDisplayPath(WorkspaceStorageMode.INTERNAL),
+                externalAppDataDisplayPath = workspaceVm.getStorageDisplayPath(WorkspaceStorageMode.EXTERNAL_APP_DATA),
+                externalAppDataAvailable = workspaceVm.isExternalAppDataAvailable(),
+                onDismiss = { showWorkspacePicker = false },
+                onUseInternalMode = {
+                    workspaceVm.switchWorkspaceStorageMode(WorkspaceStorageMode.INTERNAL)
+                    navController.popBackStack(WorkspaceRoute, inclusive = false)
+                },
+                onUseExternalAppDataMode = {
+                    workspaceVm.switchWorkspaceStorageMode(WorkspaceStorageMode.EXTERNAL_APP_DATA)
+                    navController.popBackStack(WorkspaceRoute, inclusive = false)
+                },
+                onSelectProject = { proj ->
+                    workspaceVm.switchProject(proj, openDefaultFile = true)
+                    navController.popBackStack(WorkspaceRoute, inclusive = false)
+                },
+                onOpenManualSafPicker = { safFolderLauncher.launch(null) }
+            )
         }
     }
 }
