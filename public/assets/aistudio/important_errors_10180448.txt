@@ -1,0 +1,45 @@
+BUILD FAILED - Unit & Robolectric Tests
+
+20 tests completed, 2 failed
+
+============================================================
+FAILED TEST 1
+============================================================
+ExampleRobolectricTest > native command engine runs file git and 5 level commands FAILED
+
+java.lang.AssertionError: expected:<127> but was:<0>
+    at org.junit.Assert.fail(Assert.java:89)
+    at org.junit.Assert.failNotEquals(Assert.java:835)
+    at org.junit.Assert.assertEquals(Assert.java:120)
+    at org.junit.Assert.assertEquals(Assert.java:146)
+    at com.example.ExampleRobolectricTest$native command engine runs file git and 5 level commands$1.invokeSuspend(ExampleRobolectricTest.kt:62)
+    at com.example.ExampleRobolectricTest.native command engine runs file git and 5 level commands(ExampleRobolectricTest.kt:41)
+
+============================================================
+FAILED TEST 2
+============================================================
+JCodeOverhaulAuditTest > package identity and multiline bash commands with autocd functions case and honest binary execution FAILED
+
+java.lang.AssertionError: expected:<127> but was:<0>
+    at org.junit.Assert.fail(Assert.java:89)
+    at org.junit.Assert.failNotEquals(Assert.java:835)
+    at org.junit.Assert.assertEquals(Assert.java:120)
+    at org.junit.Assert.assertEquals(Assert.java:146)
+    at com.example.JCodeOverhaulAuditTest$package identity and multiline bash commands with autocd functions case and honest binary execution$1.invokeSuspend(JCodeOverhaulAuditTest.kt:139)
+    at com.example.JCodeOverhaulAuditTest.package identity and multiline bash commands with autocd functions case and honest binary execution(JCodeOverhaulAuditTest.kt:51)
+
+============================================================
+SUMMARY
+============================================================
+Task :app:testDebugUnitTest FAILED
+
+There were failing tests.
+Report: file:///home/runner/work/Jcode/Jcode/app/build/reports/tests/testDebugUnitTest/index.html
+
+BUILD FAILED in 36s
+Process completed with exit code 1.
+
+NOTE:
+Both failures assert exit code expected 127 but got 0.
+Likely the command (e.g. "git" or other binary) was found / executed successfully
+instead of returning "command not found" (127).

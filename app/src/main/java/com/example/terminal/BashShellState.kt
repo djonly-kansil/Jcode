@@ -105,11 +105,13 @@ class BashShellState(
             "/system/bin",
             "/system/xbin"
         )
-        System.getenv("PATH")
-            ?.split(':')
-            ?.map { it.trim() }
-            ?.filter { it.isNotBlank() && it !in basePathDirs && File(it).isDirectory }
-            ?.let { basePathDirs.addAll(it) }
+        if (isAndroidDeviceRuntime()) {
+            System.getenv("PATH")
+                ?.split(':')
+                ?.map { it.trim() }
+                ?.filter { it.isNotBlank() && it !in basePathDirs && File(it).isDirectory }
+                ?.let { basePathDirs.addAll(it) }
+        }
 
         env["HOME"] = homePath
         env["PREFIX"] = prefixPath
@@ -370,4 +372,12 @@ class BashShellState(
         val clean = raw.trim().lowercase().replace(Regex("[^a-z0-9_-]"), "")
         return clean.ifBlank { "jcode" }.take(16)
     }
+}
+
+internal fun isAndroidDeviceRuntime(): Boolean {
+    val vmName = System.getProperty("java.vm.name").orEmpty()
+    val runtimeName = System.getProperty("java.runtime.name").orEmpty()
+    val fingerprint = runCatching { android.os.Build.FINGERPRINT }.getOrNull().orEmpty()
+    return (vmName.contains("Dalvik", ignoreCase = true) || runtimeName.contains("Android", ignoreCase = true)) &&
+        !fingerprint.equals("robolectric", ignoreCase = true)
 }

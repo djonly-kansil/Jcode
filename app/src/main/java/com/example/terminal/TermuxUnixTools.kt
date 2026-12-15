@@ -1956,9 +1956,16 @@ internal class TermuxUnixTools(
     private fun resolveSearchPathDirs(mergedEnv: Map<String, String>): List<String> {
         val raw = mutableListOf<String>()
         mergedEnv["PATH"].orEmpty().split(':').filterTo(raw) { it.isNotBlank() }
-        val javaHome = mergedEnv["JAVA_HOME"].orEmpty().ifBlank { System.getenv("JAVA_HOME").orEmpty() }
-        if (javaHome.isNotBlank()) raw += "$javaHome/bin"
-        System.getenv("PATH").orEmpty().split(':').filterTo(raw) { it.isNotBlank() }
+        val javaHome = mergedEnv["JAVA_HOME"].orEmpty()
+            .ifBlank { System.getenv("JAVA_HOME").orEmpty() }
+            .ifBlank { if (!isAndroidDeviceRuntime()) System.getProperty("java.home").orEmpty() else "" }
+        if (javaHome.isNotBlank()) {
+            val javaBinDir = File(javaHome, "bin")
+            val javaBinPath = runCatching { javaBinDir.canonicalPath }.getOrDefault(javaBinDir.absolutePath)
+            if (javaBinPath !in HOST_SYSTEM_BIN_DIRS) {
+                raw += javaBinPath
+            }
+        }
         return raw.distinct()
     }
 
@@ -1988,6 +1995,15 @@ internal class TermuxUnixTools(
             val candidate = File(dir, cmd)
             if (candidate.isFile && candidate.canExecute() && !isInternalCommentStub(candidate)) {
                 return candidate
+            }
+        }
+        if (cmd == "java" && !isAndroidDeviceRuntime()) {
+            for (dir in System.getenv("PATH").orEmpty().split(':')) {
+                if (dir.isBlank()) continue
+                val candidate = File(dir, "java")
+                if (candidate.isFile && candidate.canExecute() && !isInternalCommentStub(candidate)) {
+                    return candidate
+                }
             }
         }
         return null
@@ -2076,6 +2092,10 @@ internal class TermuxUnixTools(
     }
 
     companion object {
+        private val HOST_SYSTEM_BIN_DIRS = setOf(
+            "/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin"
+        )
+
         private val JCODE_BUILTIN_TOOL_NAMES = setOf(
             "bash", "sh", "pkg", "apt", "apt-get", "dpkg", "termux-setup-storage",
             "which", "whereis", "env", "printenv", "uname", "date", "chmod",
