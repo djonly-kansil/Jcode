@@ -13,7 +13,7 @@ android {
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   defaultConfig {
-    applicationId = "com.aistudio.jcode.m4k9pz"
+    applicationId = "com.jcode.editor"
     minSdk = 31
     targetSdk = 36
     versionCode = 1

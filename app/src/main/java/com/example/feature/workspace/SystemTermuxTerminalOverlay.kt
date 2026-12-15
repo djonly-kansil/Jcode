@@ -44,6 +44,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.HorizontalDivider
@@ -124,6 +125,7 @@ fun SystemTermuxTerminalOverlay(
     commandHistory: List<String>,
     terminalFontSizeSp: Int,
     onToggleWindowMode: () -> Unit,
+    onMinimize: () -> Unit,
     onClose: () -> Unit,
     onRunCommand: (String) -> Unit,
     onInterrupt: () -> Unit,
@@ -146,7 +148,7 @@ fun SystemTermuxTerminalOverlay(
     val keyboardController = LocalSoftwareKeyboardController.current
 
     BackHandler(enabled = visible) {
-        onClose()
+        onMinimize()
     }
 
     LaunchedEffect(lines.size, visible) {
@@ -183,7 +185,7 @@ fun SystemTermuxTerminalOverlay(
     }
 
     val submitInlineCommand: (String) -> Unit = { rawText ->
-        val cmd = rawText.replace("\n", "").trim()
+        val cmd = rawText.replace("\r\n", "\n").trimStart('\n').trimEnd('\n', ' ')
         if (cmd.isNotEmpty()) {
             if (ctrlArmed && cmd.equals("l", ignoreCase = true)) {
                 onRunCommand("clear")
@@ -221,7 +223,7 @@ fun SystemTermuxTerminalOverlay(
                     modifier = Modifier
                         .fillMaxSize()
                         .background(TermuxPalette.Scrim)
-                        .clickable(onClick = onClose)
+                        .clickable(onClick = onMinimize)
                 )
             }
 
@@ -350,6 +352,19 @@ fun SystemTermuxTerminalOverlay(
                         }
 
                         IconButton(
+                            onClick = onMinimize,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("termux_minimize_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Remove,
+                                contentDescription = strings.minimizePanel,
+                                tint = TermuxPalette.StdoutText
+                            )
+                        }
+
+                        IconButton(
                             onClick = onClose,
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
@@ -357,7 +372,7 @@ fun SystemTermuxTerminalOverlay(
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Close,
-                                contentDescription = strings.hidePanel,
+                                contentDescription = strings.close,
                                 tint = TermuxPalette.StdoutText
                             )
                         }
@@ -515,10 +530,15 @@ fun SystemTermuxTerminalOverlay(
                                                     }
                                                     else -> inputField = next
                                                 }
-                                            } else if (next.text.contains('\n')) {
-                                                submitInlineCommand(next.text)
                                             } else {
-                                                inputField = next
+                                                val addedTrailingNewline = next.text.endsWith('\n') &&
+                                                    next.selection.start == next.text.length &&
+                                                    next.text.length > inputField.text.length
+                                                if (addedTrailingNewline) {
+                                                    submitInlineCommand(next.text.dropLast(1))
+                                                } else {
+                                                    inputField = next
+                                                }
                                             }
                                         },
                                         textStyle = TextStyle(
@@ -608,7 +628,7 @@ fun SystemTermuxTerminalOverlay(
 
                         TermuxExtraKeyChip(label = "ESC", active = false) {
                             ctrlArmed = false
-                            if (inputField.text.isEmpty()) onClose() else inputField = TextFieldValue("")
+                            if (inputField.text.isEmpty()) onMinimize() else inputField = TextFieldValue("")
                         }
                         TermuxExtraKeyChip(label = "TAB", active = false) {
                             val res = onTabComplete(inputField.text)

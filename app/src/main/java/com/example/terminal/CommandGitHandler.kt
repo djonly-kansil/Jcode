@@ -46,6 +46,7 @@ internal object CommandGitHandler {
                 val folderName = positional.getOrNull(1)
                     ?: url.substringAfterLast('/').removeSuffix(".git").ifBlank { "cloned-repo" }
                 val targetDir = File(cwd, folderName).canonicalFile
+                val isLocal = url.startsWith("file://") || File(url).exists()
                 val account = credentialStore.resolveAccountForRemote(url)
                 val token = account?.let { credentialStore.getDecryptedToken(it.id) }
                 val creds = jgitEngine.buildCredentialsProvider(account?.username, token)
@@ -54,14 +55,23 @@ internal object CommandGitHandler {
                     targetDir = targetDir,
                     credentialsProvider = creds,
                     onProgress = {},
-                    isCancelled = { false }
+                    isCancelled = { false },
+                    allowLocalFileUrl = isLocal
                 ).fold(
-                    onSuccess = {
-                        TerminalCommandOutput(
-                            stdout = "Cloning into '$folderName'... done.",
-                            gitModified = true,
-                            filesModified = true
-                        )
+                    onSuccess = { clonedDir ->
+                        val verified = jgitEngine.verifyClonedRepository(clonedDir)
+                        if (verified.isFailure) {
+                            TerminalCommandOutput(
+                                stderr = "fatal: ${verified.exceptionOrNull()?.message ?: "cloned repository verification failed."}",
+                                exitCode = 128
+                            )
+                        } else {
+                            TerminalCommandOutput(
+                                stdout = "Cloning into '$folderName'... done.",
+                                gitModified = true,
+                                filesModified = true
+                            )
+                        }
                     },
                     onFailure = { TerminalCommandOutput(stderr = "fatal: ${it.message ?: "git clone failed."}", exitCode = 128) }
                 )

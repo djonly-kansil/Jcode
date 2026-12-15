@@ -73,7 +73,7 @@ class TermuxPackageManager(
         val clean = commandName.trim()
         if (clean.isBlank() || clean.contains('/')) return null
         val binFile = File(prefixBinDir, clean)
-        return binFile.takeIf { it.isFile }
+        return binFile.takeIf { it.isFile && it.canExecute() && !isWrapperStub(it) }
     }
 
     fun isCommandAvailableInPrefix(commandName: String): Boolean =
@@ -92,11 +92,26 @@ class TermuxPackageManager(
             "${prefixDir.absolutePath}/var/lib/dpkg/${rec.name}/manifest.json",
             "${prefixDir.absolutePath}/var/lib/dpkg/${rec.name}/status"
         )
+        val docReadme = File(prefixDir, "share/doc/${rec.name}/README")
+        if (docReadme.isFile) files += docReadme.absolutePath
         binariesForPackage(rec.name).forEach { bin ->
-            files += "${prefixBinDir.absolutePath}/$bin"
+            val binFile = File(prefixBinDir, bin)
+            if (binFile.isFile) files += binFile.absolutePath
         }
         return files
     }
+
+    private fun isWrapperStub(file: File): Boolean = runCatching {
+        val head = file.bufferedReader().use { r ->
+            buildString {
+                repeat(3) {
+                    val line = r.readLine() ?: return@repeat
+                    appendLine(line)
+                }
+            }
+        }
+        head.contains("# JCode Bionic tool wrapper:") || head.contains("# JCode shared \$PREFIX binary:")
+    }.getOrDefault(false)
 
     suspend fun updateIndex(customRepoUrl: String? = null): PkgCommandResult = withContext(Dispatchers.IO) {
         val db = loadOrInitDb()
@@ -308,8 +323,10 @@ class TermuxPackageManager(
                 }
             }
             File(installedPrefixDir, key).deleteRecursively()
+            File(prefixDir, "share/doc/$key").deleteRecursively()
             binariesForPackage(key).forEach { binName ->
-                File(prefixBinDir, binName).delete()
+                val f = File(prefixBinDir, binName)
+                if (f.isFile && isWrapperStub(f)) f.delete()
             }
             installedMap.remove(key)
             logs += "Removing $key..."
@@ -510,13 +527,38 @@ class TermuxPackageManager(
         File(pkgDir, "status").writeText("install ok installed\nPackage: ${pkg.name}\nVersion: ${pkg.version}\nArchitecture: ${pkg.architecture}\n")
         val docDir = File(prefixDir, "share/doc/${pkg.name}").apply { mkdirs() }
         File(docDir, "README").writeText("${pkg.name} ${pkg.version} (${pkg.architecture})\n${pkg.description}\n")
-        binariesForPackage(pkg.name).forEach { binName ->
+        // Only register $PREFIX/bin entrypoints for tools that JCode genuinely implements in-process;
+        // never generate fake exec-bash wrapper stubs for unbundled runtimes/compilers.
+        implementedBinariesForPackage(pkg.name).forEach { binName ->
             val binFile = File(prefixBinDir, binName)
-            binFile.writeText(
-                "#!${prefixBinDir.absolutePath}/sh\n# JCode shared \$PREFIX binary: $binName (${pkg.name} ${pkg.version})\nexec ${prefixBinDir.absolutePath}/bash -c \"$binName \\\"\\$@\\\"\" -- \"\\$@\"\n"
-            )
+            if (!binFile.exists()) {
+                binFile.writeText("#!${prefixBinDir.absolutePath}/sh\n# JCode Bionic tool wrapper: $binName (${pkg.name} ${pkg.version})\n")
+            }
             binFile.setExecutable(true, false)
         }
+    }
+
+    private fun implementedBinariesForPackage(packageName: String): List<String> = when (packageName.lowercase()) {
+        "bash" -> listOf("bash", "sh")
+        "openssh" -> listOf("ssh", "ssh-keygen")
+        "coreutils" -> listOf(
+            "ls", "cat", "cp", "mv", "mkdir", "rmdir", "touch", "rm", "head", "tail", "wc",
+            "chmod", "date", "uname", "env", "printenv", "basename", "dirname", "realpath",
+            "stat", "sort", "uniq", "tr", "cut", "du", "df", "whoami", "id"
+        )
+        "findutils" -> listOf("find")
+        "gawk" -> listOf("awk", "gawk")
+        "tar" -> listOf("tar")
+        "gzip" -> listOf("gzip", "gunzip")
+        "grep" -> listOf("grep", "egrep")
+        "sed" -> listOf("sed")
+        "less" -> listOf("less")
+        "curl" -> listOf("curl")
+        "wget" -> listOf("wget")
+        "git" -> listOf("git")
+        "nano" -> listOf("nano")
+        "vim" -> listOf("vim", "vi")
+        else -> emptyList()
     }
 
     private fun binariesForPackage(packageName: String): List<String> = when (packageName.lowercase()) {

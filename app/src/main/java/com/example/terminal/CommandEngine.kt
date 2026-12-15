@@ -102,6 +102,27 @@ class NativeCommandEngine(
         systemSession?.interruptForeground()
     }
 
+    fun sendSystemInteractiveInput(line: String): Boolean =
+        systemSession?.sendInteractiveInput(line) ?: false
+
+    fun isSystemSessionRunning(): Boolean =
+        systemSession?.isProcessRunning() == true
+
+    fun closeSystemSession() {
+        systemSession?.cleanupSession()
+        systemSession = null
+    }
+
+    fun interruptProjectSession(projectRoot: File) {
+        projectSessions[projectRoot.canonicalPath]?.interruptForeground()
+    }
+
+    fun sendProjectInteractiveInput(projectRoot: File, line: String): Boolean =
+        projectSessions[projectRoot.canonicalPath]?.sendInteractiveInput(line) ?: false
+
+    fun isProjectSessionRunning(projectRoot: File): Boolean =
+        projectSessions[projectRoot.canonicalPath]?.isProcessRunning() == true
+
     fun completeSystemTab(currentInput: String): TabCompletionResult {
         val session = systemSession ?: return TabCompletionResult(currentInput)
         return session.completeTabInput(currentInput, sharedStorageResolver)

@@ -197,6 +197,8 @@ fun JCodeRootApp(container: AppContainer) {
                         onToggleBottomPanel = workspaceVm::toggleBottomPanel,
                         onUpdateBottomPanelHeight = workspaceVm::updateBottomPanelHeight,
                         onRunTerminalCommand = workspaceVm::executeTerminalCommand,
+                        onInterruptTerminal = workspaceVm::interruptTerminal,
+                        onTabCompleteTerminal = workspaceVm::completeTerminalTab,
                         onToggleTerminalLineSelection = workspaceVm::toggleTerminalLineSelection,
                         onSelectAllTerminalLines = workspaceVm::selectAllTerminalLines,
                         onClearTerminalLineSelection = workspaceVm::clearTerminalLineSelection,
@@ -211,6 +213,7 @@ fun JCodeRootApp(container: AppContainer) {
                             workspaceVm.postStatus(String.format(currentStrings.copiedSelectedFormat, count))
                         },
                         onOpenSystemTerminal = workspaceVm::openSystemTerminal,
+                        onMinimizeSystemTerminal = workspaceVm::minimizeSystemTerminal,
                         onCloseSystemTerminal = workspaceVm::closeSystemTerminal,
                         onToggleSystemTerminalWindowMode = workspaceVm::toggleSystemTerminalWindowMode,
                         onRunSystemTerminalCommand = workspaceVm::executeSystemTerminalCommand,

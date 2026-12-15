@@ -53,19 +53,16 @@ class ExampleRobolectricTest {
         val statusOut = container.commandEngine.execute("git status", root, root, "Dev", "dev@jcode.local")
         assertTrue(statusOut.stdout.contains("On branch"))
 
-        // Level 2 command gated at Level 1, unlocked at Level 2
-        val blocked = container.commandEngine.executeWithLevel("npm -v", root, root, "Dev", "dev@jcode.local", activeLevel = 1)
-        assertTrue(blocked.stderr.contains("Developer Terminal"))
+        // Unbundled binaries without a real executable on $PATH must fail honestly with exit code 127
+        val missingCmdOut = container.commandEngine.executeWithLevel("jcode_unbundled_tool -v", root, root, "Dev", "dev@jcode.local", activeLevel = 2)
+        assertEquals(127, missingCmdOut.exitCode)
+        assertTrue(missingCmdOut.stderr.contains("not found", ignoreCase = true) || missingCmdOut.stderr.contains("not installed", ignoreCase = true))
 
-        val npmOut = container.commandEngine.executeWithLevel("npm -v", root, root, "Dev", "dev@jcode.local", activeLevel = 2)
-        assertTrue(npmOut.stdout.contains("10."))
-
-        // Level 3, 4, 5 commands
         val phpOut = container.commandEngine.executeWithLevel("php -v", root, root, "Dev", "dev@jcode.local", activeLevel = 3)
-        assertTrue(phpOut.stdout.contains("PHP"))
+        assertEquals(127, phpOut.exitCode)
 
         val clangOut = container.commandEngine.executeWithLevel("clangd", root, root, "Dev", "dev@jcode.local", activeLevel = 4)
-        assertTrue(clangOut.stdout.contains("clangd"))
+        assertEquals(127, clangOut.exitCode)
 
         val prootOut = container.commandEngine.executeWithLevel("proot", root, root, "Dev", "dev@jcode.local", activeLevel = 5)
         assertTrue(prootOut.stdout.contains("PRoot"))

@@ -33,7 +33,7 @@ class SafWorkspaceManager(private val context: Context) {
             name = doc.name ?: "External Folder",
             rootPathOrUri = treeUri.toString(),
             isExternalSaf = true,
-            isGitRepo = false,
+            isGitRepo = doc.findFile(".git") != null,
             lastOpenedMillis = doc.lastModified()
         )
     }
@@ -192,17 +192,26 @@ class SafWorkspaceManager(private val context: Context) {
             val rootDoc = DocumentFile.fromTreeUri(context, targetTreeUri)
                 ?: error("Selected external SAF folder is unavailable.")
             val destRoot = if (!subfolderName.isNullOrBlank()) {
-                rootDoc.findFile(subfolderName)?.takeIf { it.isDirectory }
-                    ?: rootDoc.createDirectory(subfolderName)
-                    ?: error("Unable to create '$subfolderName' inside external folder.")
+                val existingSub = rootDoc.findFile(subfolderName)
+                if (existingSub != null) {
+                    require(existingSub.isDirectory && existingSub.listFiles().isEmpty()) {
+                        "Destination folder '$subfolderName' in external storage already exists and is not empty."
+                    }
+                    existingSub
+                } else {
+                    rootDoc.createDirectory(subfolderName)
+                        ?: error("Unable to create '$subfolderName' inside external folder.")
+                }
             } else {
+                require(rootDoc.listFiles().isEmpty()) {
+                    "Selected external folder '${rootDoc.name}' is not empty. Enable subfolder creation or choose an empty folder."
+                }
                 rootDoc
             }
             var copiedFiles = 0
             fun copyRecursive(localDir: File, targetDoc: DocumentFile) {
                 val children = localDir.listFiles() ?: return
                 for (child in children) {
-                    if (child.name == ".git") continue
                     if (child.isDirectory) {
                         val existingSub = targetDoc.findFile(child.name)?.takeIf { it.isDirectory }
                         val nextDoc = existingSub ?: targetDoc.createDirectory(child.name)

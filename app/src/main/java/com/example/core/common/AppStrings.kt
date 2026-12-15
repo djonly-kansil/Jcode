@@ -270,6 +270,8 @@ interface AppStrings {
     val copiedSelectedFormat: String
     val dragToResizeCd: String
     val setupSharedStorageCd: String
+    val minimizePanel: String
+    val terminalOnLabel: String
 }
 
 object EnglishStrings : AppStrings {
@@ -522,6 +524,8 @@ object EnglishStrings : AppStrings {
     override val copiedSelectedFormat = "Copied %d selected line(s)"
     override val dragToResizeCd = "Drag to resize bottom panel"
     override val setupSharedStorageCd = "Link Android shared storage (SAF)"
+    override val minimizePanel = "Minimize"
+    override val terminalOnLabel = "TERMINAL ON"
 }
 
 object IndonesianStrings : AppStrings {
@@ -774,6 +778,8 @@ object IndonesianStrings : AppStrings {
     override val copiedSelectedFormat = "%d baris terpilih disalin"
     override val dragToResizeCd = "Seret untuk mengubah ukuran panel bawah"
     override val setupSharedStorageCd = "Tautkan penyimpanan bersama Android (SAF)"
+    override val minimizePanel = "Perkecil"
+    override val terminalOnLabel = "TERMINAL ON"
 }
 
 fun stringsFor(language: AppLanguage): AppStrings = when (language) {

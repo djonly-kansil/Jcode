@@ -14,6 +14,20 @@ class InternalWorkspaceManager(
 ) {
     fun isExternalAppDataAvailable(): Boolean = externalAppFilesDir != null
 
+    fun isPermittedWorkspaceDirectory(dir: File): Boolean {
+        val target = runCatching { dir.canonicalFile }.getOrNull() ?: return false
+        val bases = listOfNotNull(appFilesDir, externalAppFilesDir).mapNotNull {
+            runCatching { it.canonicalFile }.getOrNull()
+        }
+        return bases.any { base ->
+            val rel = target.relativeToOrNull(base)?.invariantSeparatorsPath ?: return@any false
+            val parts = rel.split('/').filter { it.isNotBlank() }
+            if (parts.size < 2) return@any false
+            val top = parts.first()
+            top != "home" && top != "usr" && !top.startsWith("jcode_") && !top.startsWith(".")
+        }
+    }
+
     private fun sanitizeSubdir(subdir: String): String {
         val cleaned = subdir.trim()
             .replace("..", "")

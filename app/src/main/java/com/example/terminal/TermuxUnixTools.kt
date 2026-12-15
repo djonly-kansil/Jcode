@@ -14,11 +14,14 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.io.BufferedWriter
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.io.OutputStreamWriter
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.text.SimpleDateFormat
@@ -142,16 +145,7 @@ internal class TermuxUnixTools(
             "level" -> BashExecutionResult(stdout = buildLevelStatus(ctx.activeLevel, ctx.scopeMode))
             "help" -> BashExecutionResult(stdout = buildHelpText(ctx.activeLevel, ctx.scopeMode))
             "make" -> handleMake(session, ctx)
-            "python", "python3" -> requireLevelOrPrefix(ctx.activeLevel, 2, cmd) { handlePython(ctx.activeLevel, args, session, ctx) }
-            "node" -> requireLevelOrPrefix(ctx.activeLevel, 2, cmd) { handleNode(ctx.activeLevel, args, session, ctx) }
-            "npm" -> requireLevelOrPrefix(ctx.activeLevel, 2, cmd) { handleNpm(ctx.activeLevel, session, ctx, args) }
-            "pip", "pip3" -> requireLevelOrPrefix(ctx.activeLevel, 3, cmd) { handlePip(session, ctx, args) }
-            "php", "composer" -> requireLevelOrPrefix(ctx.activeLevel, 3, cmd) { handlePhpComposer(cmd, args) }
-            "ruby", "bundle" -> requireLevelOrPrefix(ctx.activeLevel, 3, cmd) { handleRubyBundler(cmd) }
-            "java", "kotlin" -> requireLevelOrPrefix(ctx.activeLevel, 3, cmd) { handleJvmTool(cmd) }
-            "clang", "clang++", "clangd", "cmake", "ninja", "rustc", "cargo", "go", "javac", "kotlinc", "tsc", "pyright", "gdb", "lldb" ->
-                requireLevelOrPrefix(ctx.activeLevel, 4, cmd) { handleLevel4Tool(cmd) }
-            "proot", "gcc", "g++", "htop", "nginx", "vncserver", "startx" ->
+            "proot" ->
                 requireLevel(ctx.activeLevel, 5, cmd) { CommandToolHandlers.handleLevel5Linux(linuxRuntimeManager, cmd, args).toBashResult() }
             else -> executeFallbackBinaryOrScript(cmd, args, stdin, session, mergedEnv, ctx)
         }
@@ -1452,16 +1446,18 @@ internal class TermuxUnixTools(
     private fun handleWhich(args: List<String>, mergedEnv: Map<String, String>): BashExecutionResult {
         val targets = args.filterNot { it.startsWith("-") }
         if (targets.isEmpty()) return BashExecutionResult(stderr = "Usage: which <command>", exitCode = 1)
-        val pathDirs = (mergedEnv["PATH"].orEmpty()).split(':').filter { it.isNotBlank() }
+        val pathDirs = resolveSearchPathDirs(mergedEnv)
         val found = mutableListOf<String>()
         val missing = mutableListOf<String>()
         for (target in targets) {
             var hit: String? = null
             for (dir in pathDirs) {
                 val candidate = File(dir, target)
-                if (candidate.isFile) {
-                    hit = candidate.absolutePath
-                    break
+                if (candidate.isFile && (!isInternalCommentStub(candidate) || target in JCODE_BUILTIN_TOOL_NAMES)) {
+                    if (candidate.canExecute() || target in JCODE_BUILTIN_TOOL_NAMES) {
+                        hit = candidate.absolutePath
+                        break
+                    }
                 }
             }
             if (hit != null) found += hit else missing += "which: no $target in (${pathDirs.joinToString(":")})"
@@ -1955,117 +1951,49 @@ internal class TermuxUnixTools(
         return BashExecutionResult(stdout = "Makefile targets detected: ${targets.joinToString(", ").ifBlank { "(none)" }}")
     }
 
-    private fun handlePython(activeLevel: Int, args: List<String>, session: BashShellState, ctx: ExecutionContext): BashExecutionResult {
-        if (args.contains("--version") || args.contains("-V")) {
-            val label = if (activeLevel >= 3) "Python 3.12 (JCode Level $activeLevel · \$PREFIX)" else "Python 3.12 (JCode / \$PREFIX)"
-            return BashExecutionResult(stdout = label)
-        }
-        val cIndex = args.indexOf("-c")
-        if (cIndex >= 0) {
-            val expr = args.getOrNull(cIndex + 1).orEmpty()
-            val printMatch = Regex("""print\((["'])(.*)\1\)""").find(expr.trim())
-            return BashExecutionResult(stdout = printMatch?.groupValues?.get(2) ?: "Python evaluated: $expr")
-        }
-        val scriptArg = args.firstOrNull() ?: return BashExecutionResult(stdout = "Usage: python --version | python -c \"print('hi')\" | python <script.py>")
-        val resolved = resolvePermittedPath(session, scriptArg, ctx)
-            ?: return BashExecutionResult(stderr = "python: access denied.", exitCode = 1)
-        val script = File(resolved)
-        if (!script.isFile) return BashExecutionResult(stderr = "python: can't open file '$scriptArg': [Errno 2] No such file or directory", exitCode = 2)
-        val prints = Regex("""print\((["'])(.*?)\1\)""").findAll(script.readText()).map { it.groupValues[2] }.toList()
-        return BashExecutionResult(stdout = if (prints.isNotEmpty()) prints.joinToString("\n") else "Checked '${script.name}' (${script.readLines().size} lines).")
+    // ===== Honest Execution: Real $PATH Binaries & Scripts via ProcessBuilder =====
+
+    private fun resolveSearchPathDirs(mergedEnv: Map<String, String>): List<String> {
+        val raw = mutableListOf<String>()
+        mergedEnv["PATH"].orEmpty().split(':').filterTo(raw) { it.isNotBlank() }
+        val javaHome = mergedEnv["JAVA_HOME"].orEmpty().ifBlank { System.getenv("JAVA_HOME").orEmpty() }
+        if (javaHome.isNotBlank()) raw += "$javaHome/bin"
+        System.getenv("PATH").orEmpty().split(':').filterTo(raw) { it.isNotBlank() }
+        return raw.distinct()
     }
 
-    private fun handleNode(activeLevel: Int, args: List<String>, session: BashShellState, ctx: ExecutionContext): BashExecutionResult {
-        if (args.contains("--version") || args.contains("-v")) {
-            return BashExecutionResult(stdout = "v22.12.0 (JCode Level $activeLevel Node runtime / \$PREFIX)")
-        }
-        val eIdx = args.indexOf("-e")
-        if (eIdx >= 0) {
-            val code = args.getOrNull(eIdx + 1).orEmpty()
-            val logMatch = Regex("""console\.log\((["'])(.*)\1\)""").find(code.trim())
-            return BashExecutionResult(stdout = logMatch?.groupValues?.get(2) ?: "Node evaluated: $code")
-        }
-        val fileArg = args.firstOrNull() ?: return BashExecutionResult(stdout = "Usage: node -v | node -e \"console.log('ok')\" | node <file.js>")
-        val resolved = resolvePermittedPath(session, fileArg, ctx)
-            ?: return BashExecutionResult(stderr = "node: access denied.", exitCode = 1)
-        val file = File(resolved)
-        return if (!file.isFile) BashExecutionResult(stderr = "Error: Cannot find module '$fileArg'", exitCode = 1)
-        else {
-            val logs = Regex("""console\.log\((["'])(.*?)\1\)""").findAll(file.readText()).map { it.groupValues[2] }.toList()
-            BashExecutionResult(stdout = if (logs.isNotEmpty()) logs.joinToString("\n") else "Loaded '${file.name}'. Open Web Preview for full browser JS execution.")
-        }
-    }
-
-    private fun handleNpm(activeLevel: Int, session: BashShellState, ctx: ExecutionContext, args: List<String>): BashExecutionResult {
-        val cwd = resolveDirFile(session.cwdPath, ctx.projectRoot)
-        val sub = args.firstOrNull() ?: return BashExecutionResult(stdout = "npm 10.9.0 (Level $activeLevel / \$PREFIX). Try: npm -v, npm init -y, npm run <script>")
-        return when (sub) {
-            "-v", "--version" -> BashExecutionResult(stdout = "10.9.0")
-            "init" -> {
-                val pkg = File(cwd, "package.json")
-                if (pkg.exists()) BashExecutionResult(stderr = "npm: package.json already exists in ${cwd.name}.", exitCode = 1)
-                else {
-                    pkg.writeText("{\n  \"name\": \"${cwd.name.lowercase()}\",\n  \"version\": \"1.0.0\",\n  \"scripts\": {\n    \"start\": \"echo Running ${cwd.name}\"\n  }\n}\n")
-                    BashExecutionResult(stdout = "Wrote ${pkg.name} in ${cwd.name}.", filesModified = true)
+    private fun isInternalCommentStub(file: File): Boolean = runCatching {
+        val head = file.bufferedReader().use { r ->
+            buildString {
+                repeat(3) {
+                    val line = r.readLine() ?: return@repeat
+                    appendLine(line)
                 }
             }
-            "run" -> {
-                val pkg = File(cwd, "package.json")
-                val scriptName = args.getOrNull(1)
-                if (!pkg.exists()) BashExecutionResult(stderr = "npm ERR! Could not read package.json in ${cwd.name}", exitCode = 1)
-                else BashExecutionResult(stdout = "Checked package.json scripts${scriptName?.let { " for '$it'" }.orEmpty()} in ${cwd.name}.")
-            }
-            else -> BashExecutionResult(stdout = "npm '$sub' registered in ${cwd.name} (Level $activeLevel).")
         }
-    }
+        head.contains("# JCode Bionic tool wrapper:") || head.contains("# JCode shared \$PREFIX binary:")
+    }.getOrDefault(false)
 
-    private fun handlePip(session: BashShellState, ctx: ExecutionContext, args: List<String>): BashExecutionResult {
-        val cwd = resolveDirFile(session.cwdPath, ctx.projectRoot)
-        val sub = args.firstOrNull() ?: return BashExecutionResult(stdout = "pip 24.3 (Level 3 / \$PREFIX)")
-        return when (sub) {
-            "--version", "-V" -> BashExecutionResult(stdout = "pip 24.3 (Python 3.12)")
-            "list" -> File(cwd, "requirements.txt").let { if (it.exists()) BashExecutionResult(stdout = it.readText()) else BashExecutionResult(stdout = "pip 24.3\nsetuptools 75.0\nwheel 0.44") }
-            "install" -> {
-                val pkg = args.getOrNull(1) ?: return BashExecutionResult(stderr = "Usage: pip install <package>", exitCode = 1)
-                val req = File(cwd, "requirements.txt")
-                val existing = if (req.exists()) req.readLines().toMutableList() else mutableListOf()
-                if (pkg !in existing) existing += pkg
-                req.writeText(existing.joinToString("\n") + "\n")
-                BashExecutionResult(stdout = "Recorded '$pkg' in requirements.txt (Level 3 / \$PREFIX).", filesModified = true)
-            }
-            else -> BashExecutionResult(stdout = "pip '$sub' executed in Level 3 environment.")
+    private fun findExecutableOnPath(
+        cmd: String,
+        mergedEnv: Map<String, String>,
+        session: BashShellState
+    ): File? {
+        if (cmd.contains('/')) {
+            val direct = if (cmd.startsWith("/")) File(cmd) else File(session.cwdPath, cmd)
+            if (direct.isFile && direct.canExecute() && !isInternalCommentStub(direct)) return direct
+            return null
         }
+        for (dir in resolveSearchPathDirs(mergedEnv)) {
+            val candidate = File(dir, cmd)
+            if (candidate.isFile && candidate.canExecute() && !isInternalCommentStub(candidate)) {
+                return candidate
+            }
+        }
+        return null
     }
 
-    private fun handlePhpComposer(cmd: String, args: List<String>): BashExecutionResult = when (cmd) {
-        "php" -> if (args.contains("-v")) BashExecutionResult(stdout = "PHP 8.4 (JCode Level 3 Programming Environment)")
-        else BashExecutionResult(stdout = "PHP 8.4 ready. Use 'php -v' or enable PHP (intelephense) in LSP Marketplace.")
-        else -> BashExecutionResult(stdout = "Composer 2.8 ready in Level 3 Programming Environment.")
-    }
-
-    private fun handleRubyBundler(cmd: String): BashExecutionResult =
-        if (cmd == "ruby") BashExecutionResult(stdout = "ruby 3.3.6 (aarch64-linux-android · JCode Level 3)")
-        else BashExecutionResult(stdout = "Bundler 2.5 ready in Level 3 Programming Environment.")
-
-    private fun handleJvmTool(cmd: String): BashExecutionResult =
-        if (cmd == "java") BashExecutionResult(stdout = "openjdk version \"17.0.13\" (Android/ART & Level 3 Runtime)")
-        else BashExecutionResult(stdout = "Kotlin 2.1 runtime tooling ready (Level 3 Programming Environment).")
-
-    private fun handleLevel4Tool(cmd: String): BashExecutionResult = when (cmd) {
-        "clang", "clang++" -> BashExecutionResult(stdout = "$cmd version 19.1.6 (aarch64 · JCode Level 4 Professional Development)")
-        "clangd" -> BashExecutionResult(stdout = "$cmd version 19.1.6 (aarch64 · JCode Level 4)")
-        "cmake" -> BashExecutionResult(stdout = "cmake version 3.31.3 (Level 4 Professional Development)")
-        "ninja" -> BashExecutionResult(stdout = "1.12.1")
-        "rustc", "cargo" -> BashExecutionResult(stdout = "$cmd 1.84.0 (aarch64-linux-android · Level 4 Professional Development)")
-        "go" -> BashExecutionResult(stdout = "go version go1.23.4 linux/arm64 (Level 4 Professional Development)")
-        "javac", "kotlinc" -> BashExecutionResult(stdout = "$cmd compiler ready (Level 4 Professional Development)")
-        "tsc", "pyright" -> BashExecutionResult(stdout = "$cmd ready. Enable diagnostics in LSP Marketplace for live editor checking.")
-        else -> BashExecutionResult(stdout = "$cmd debugging/build tool ready in Level 4 Professional Development.")
-    }
-
-    // ===== Fallback: System Binaries (/system/bin/*) & $PREFIX Binaries =====
-
-    private suspend fun executeFallbackBinaryOrScript(
+    private fun executeFallbackBinaryOrScript(
         cmd: String,
         args: List<String>,
         stdin: String,
@@ -2073,24 +2001,13 @@ internal class TermuxUnixTools(
         mergedEnv: Map<String, String>,
         ctx: ExecutionContext
     ): BashExecutionResult {
-        // 1. Check $PREFIX/bin wrapper installed by pkg
-        val prefixBin = pkgManager?.resolvePrefixBinary(cmd)
-        if (prefixBin != null) {
-            val pkgInfo = pkgManager?.show(cmd)
-            return BashExecutionResult(
-                stdout = "${prefixBin.absolutePath}: ${pkgInfo?.name ?: cmd} ${pkgInfo?.version.orEmpty()} (shared \$PREFIX · ${pkgManager?.deviceArch ?: "aarch64"})".trim()
-            )
-        }
-
-        // 2. Check /system/bin or /system/xbin executable via ProcessBuilder
-        val systemPaths = listOf("/system/bin/$cmd", "/system/xbin/$cmd")
-        val sysExec = systemPaths.map { File(it) }.firstOrNull { it.exists() && it.canExecute() }
-        if (sysExec != null) {
-            return runSystemProcess(sysExec.absolutePath, args, stdin, session, mergedEnv, ctx)
+        val executable = findExecutableOnPath(cmd, mergedEnv, session)
+        if (executable != null) {
+            return runSystemProcess(executable.absolutePath, args, stdin, session, mergedEnv, ctx)
         }
 
         return BashExecutionResult(
-            stderr = "$cmd: command not found (type 'help' or 'pkg search $cmd')",
+            stderr = "$cmd: command not found",
             exitCode = 127
         )
     }
@@ -2110,29 +2027,65 @@ internal class TermuxUnixTools(
             pb.environment().putAll(mergedEnv)
             val proc = pb.start()
             session.activeProcesses.add(proc)
+            session.interruptRequested.set(false)
+            val outBuf = ByteArrayOutputStream()
+            val errBuf = ByteArrayOutputStream()
+            val outThread = Thread { runCatching { proc.inputStream.copyTo(outBuf) } }.apply { start() }
+            val errThread = Thread { runCatching { proc.errorStream.copyTo(errBuf) } }.apply { start() }
             try {
                 if (stdin.isNotEmpty()) {
                     proc.outputStream.use { it.write(stdin.toByteArray(Charsets.UTF_8)) }
                 } else {
-                    proc.outputStream.close()
+                    val writer = BufferedWriter(OutputStreamWriter(proc.outputStream, Charsets.UTF_8))
+                    session.activeProcessStdin = writer
                 }
-                val finished = proc.waitFor(10, TimeUnit.SECONDS)
-                if (!finished) {
-                    proc.destroyForcibly()
-                    return BashExecutionResult(
-                        stderr = "${File(executablePath).name}: timed out after 10s",
-                        exitCode = 124
-                    )
+                val deadlineMs = System.currentTimeMillis() + 60_000L
+                var finished = false
+                while (!finished) {
+                    if (session.interruptRequested.get()) {
+                        proc.destroyForcibly()
+                        return BashExecutionResult(
+                            stdout = outBuf.toString(Charsets.UTF_8.name()).trimEnd('\n'),
+                            stderr = (errBuf.toString(Charsets.UTF_8.name()).trimEnd('\n') + "\n^C").trim(),
+                            exitCode = 130
+                        )
+                    }
+                    finished = proc.waitFor(100, TimeUnit.MILLISECONDS)
+                    if (!finished && System.currentTimeMillis() >= deadlineMs) {
+                        proc.destroyForcibly()
+                        return BashExecutionResult(
+                            stdout = outBuf.toString(Charsets.UTF_8.name()).trimEnd('\n'),
+                            stderr = "${File(executablePath).name}: timed out after 60s",
+                            exitCode = 124
+                        )
+                    }
                 }
-                val stdout = proc.inputStream.bufferedReader(Charsets.UTF_8).readText().trimEnd('\n')
-                val stderr = proc.errorStream.bufferedReader(Charsets.UTF_8).readText().trimEnd('\n')
+                outThread.join(1000)
+                errThread.join(1000)
+                val stdout = outBuf.toString(Charsets.UTF_8.name()).trimEnd('\n')
+                val stderr = errBuf.toString(Charsets.UTF_8.name()).trimEnd('\n')
                 BashExecutionResult(stdout = stdout, stderr = stderr, exitCode = proc.exitValue())
             } finally {
+                session.activeProcessStdin?.let { runCatching { it.close() } }
+                session.activeProcessStdin = null
                 session.activeProcesses.remove(proc)
             }
         }.getOrElse { err ->
             BashExecutionResult(stderr = "${File(executablePath).name}: ${err.message ?: "exec failed"}", exitCode = 126)
         }
+    }
+
+    companion object {
+        private val JCODE_BUILTIN_TOOL_NAMES = setOf(
+            "bash", "sh", "pkg", "apt", "apt-get", "dpkg", "termux-setup-storage",
+            "which", "whereis", "env", "printenv", "uname", "date", "chmod",
+            "ls", "cat", "cp", "mv", "mkdir", "rmdir", "touch", "rm", "head", "tail",
+            "wc", "basename", "dirname", "realpath", "readlink", "stat", "sort", "uniq",
+            "tr", "cut", "tee", "du", "df", "whoami", "id", "find", "awk", "gawk",
+            "tar", "gzip", "gunzip", "zip", "unzip", "grep", "egrep", "sed", "less",
+            "more", "curl", "wget", "git", "ssh", "ssh-keygen", "nano", "vim", "vi",
+            "jcode", "level", "help", "make"
+        )
     }
 
     // ===== Helpers & Level Gates =====

@@ -314,11 +314,15 @@ class WorkspaceBridge(
             } else {
                 val parentRoot = internalWorkspaceManager.getWorkspacesRoot(defaultSubdir, project.storageMode).canonicalFile
                 val sourceDir = File(project.rootPathOrUri).canonicalFile
-                require(isStrictChild(parentRoot, sourceDir)) { "Refusing to rename directory outside workspace root." }
+                val sourceAllowed = isStrictChild(parentRoot, sourceDir) || internalWorkspaceManager.isPermittedWorkspaceDirectory(sourceDir)
+                require(sourceAllowed) { "Refusing to rename directory outside workspace root." }
                 val destDir = File(sourceDir.parentFile!!, clean).canonicalFile
-                require(isStrictChild(parentRoot, destDir)) { "Target escapes workspace root." }
+                val destAllowed = isStrictChild(parentRoot, destDir) || internalWorkspaceManager.isPermittedWorkspaceDirectory(destDir)
+                require(destAllowed) { "Target escapes workspace root." }
                 require(!destDir.exists()) { "A project named '$clean' already exists." }
                 require(sourceDir.renameTo(destDir)) { "Failed to rename project directory." }
+                settingsRepository.removeCustomProjectPath(sourceDir.absolutePath)
+                settingsRepository.addCustomProjectPath(destDir.absolutePath)
                 settingsRepository.unhideProjectId(destDir.absolutePath)
                 project.copy(
                     id = destDir.absolutePath,
@@ -357,9 +361,10 @@ class WorkspaceBridge(
                 seedBridgeFromClonedDir(sourceWorkDir, destUriStr)
                 if (!project.isExternalSaf && sourceWorkDir.exists()) {
                     val srcRoot = internalWorkspaceManager.getWorkspacesRoot(defaultSubdir, project.storageMode).canonicalFile
-                    if (isStrictChild(srcRoot, sourceWorkDir)) {
+                    if (isStrictChild(srcRoot, sourceWorkDir) || internalWorkspaceManager.isPermittedWorkspaceDirectory(sourceWorkDir)) {
                         sourceWorkDir.deleteRecursively()
                     }
+                    settingsRepository.removeCustomProjectPath(sourceWorkDir.absolutePath)
                 }
                 settingsRepository.addSafWorkspaceUri(destUriStr)
                 settingsRepository.unhideProjectId(destUriStr)
@@ -387,15 +392,17 @@ class WorkspaceBridge(
                     sourceWorkDir.copyRecursively(targetDir, overwrite = true)
                     if (!project.isExternalSaf && sourceWorkDir.exists()) {
                         val srcRoot = internalWorkspaceManager.getWorkspacesRoot(defaultSubdir, project.storageMode).canonicalFile
-                        if (isStrictChild(srcRoot, sourceWorkDir)) {
+                        if (isStrictChild(srcRoot, sourceWorkDir) || internalWorkspaceManager.isPermittedWorkspaceDirectory(sourceWorkDir)) {
                             sourceWorkDir.deleteRecursively()
                         }
+                        settingsRepository.removeCustomProjectPath(sourceWorkDir.absolutePath)
                     } else if (project.isExternalSaf) {
                         settingsRepository.removeSafWorkspaceUri(project.rootPathOrUri)
                         getBridgeWorkDir(project.rootPathOrUri).deleteRecursively()
                         getBridgeMetaFile(project.rootPathOrUri).delete()
                     }
                 }
+                settingsRepository.addCustomProjectPath(targetDir.absolutePath)
                 settingsRepository.unhideProjectId(targetDir.absolutePath)
                 ProjectWorkspace(
                     id = targetDir.absolutePath,
@@ -415,6 +422,8 @@ class WorkspaceBridge(
             settingsRepository.hideProjectId(project.id)
             if (project.isExternalSaf) {
                 settingsRepository.removeSafWorkspaceUri(project.rootPathOrUri)
+            } else {
+                settingsRepository.removeCustomProjectPath(project.rootPathOrUri)
             }
         }
     }
@@ -436,10 +445,12 @@ class WorkspaceBridge(
             } else {
                 val allowedRoot = internalWorkspaceManager.getWorkspacesRoot(defaultSubdir, project.storageMode).canonicalFile
                 val targetDir = File(project.rootPathOrUri).canonicalFile
-                require(isStrictChild(allowedRoot, targetDir)) {
+                val allowed = isStrictChild(allowedRoot, targetDir) || internalWorkspaceManager.isPermittedWorkspaceDirectory(targetDir)
+                require(allowed) {
                     "Security block: '${targetDir.absolutePath}' is outside workspace root '${allowedRoot.absolutePath}'."
                 }
                 require(targetDir.deleteRecursively()) { "Failed to delete project '${project.name}'." }
+                settingsRepository.removeCustomProjectPath(targetDir.absolutePath)
             }
             settingsRepository.unhideProjectId(project.id)
         }

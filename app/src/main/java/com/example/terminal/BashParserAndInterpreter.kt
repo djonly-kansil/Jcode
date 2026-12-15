@@ -29,7 +29,7 @@ typealias ExternalCommandExecutor = suspend (
 ) -> BashExecutionResult
 
 private enum class OpKind {
-    SEMI, NEWLINE, AND_IF, OR_IF, BG, PIPE,
+    SEMI, DOUBLE_SEMI, NEWLINE, AND_IF, OR_IF, BG, PIPE,
     REDIR_OUT, REDIR_APPEND, REDIR_IN, REDIR_ERR, REDIR_ERR_APPEND,
     REDIR_ERR_TO_OUT, REDIR_BOTH, REDIR_BOTH_APPEND, HERE_STRING,
     LBRACE, RBRACE, LPAREN, RPAREN
@@ -272,13 +272,14 @@ class BashParserAndInterpreter(
             }
         }
 
-        // Control keywords: if / for / while / until / function
+        // Control keywords: if / for / while / until / case / function
         if (first is LexToken.Word) {
             when (first.raw) {
                 "if" -> return evalIfStatement(tokens, session, stdin)
                 "for" -> return evalForLoop(tokens, session, stdin)
                 "while" -> return evalWhileLoop(tokens, session, stdin, invert = false)
                 "until" -> return evalWhileLoop(tokens, session, stdin, invert = true)
+                "case" -> return evalCaseStatement(tokens, session, stdin)
                 "function" -> return evalFunctionDef(tokens, session)
             }
             // POSIX function definition: name() { ... }
@@ -366,7 +367,7 @@ class BashParserAndInterpreter(
         val savedEnv = envAssigns.mapValues { (k, _) -> session.resolveVariable(k) }
         envAssigns.forEach { (k, v) -> session.exportVariable(k, v) }
         val execRes = try {
-            dispatchCommand(cmd, args, effectiveStdin, session, envAssigns)
+            dispatchCommand(cmd, args, effectiveStdin, session, envAssigns, firstWordRaw)
         } finally {
             if (envAssigns.isNotEmpty()) {
                 envAssigns.keys.forEach { k ->
@@ -384,7 +385,8 @@ class BashParserAndInterpreter(
         args: List<String>,
         stdin: String,
         session: BashShellState,
-        envOverrides: Map<String, String>
+        envOverrides: Map<String, String>,
+        rawFirstWord: String = cmd
     ): BashExecutionResult {
         // 1. User-defined shell function
         session.functions[cmd]?.let { fn ->
@@ -464,8 +466,26 @@ class BashParserAndInterpreter(
             } else {
                 BashExecutionResult(stdout = "Use the close button to hide the bottom panel.", exitCode = 0)
             }
-            else -> externalExecutor(cmd, args, stdin, session, envOverrides)
+            else -> {
+                val res = externalExecutor(cmd, args, stdin, session, envOverrides)
+                if (res.exitCode == 127 && args.isEmpty() && isDirectDirNavigationToken(rawFirstWord, cmd) && isDirPath(session, cmd)) {
+                    handleCd(listOf(cmd), session)
+                } else {
+                    res
+                }
+            }
         }
+    }
+
+    private fun isDirectDirNavigationToken(rawFirstWord: String, expandedCmd: String): Boolean {
+        return rawFirstWord.contains('$') ||
+            rawFirstWord.startsWith("~") ||
+            rawFirstWord.startsWith("/") ||
+            rawFirstWord.startsWith(".") ||
+            expandedCmd.startsWith("/") ||
+            expandedCmd == ".." ||
+            expandedCmd.startsWith("./") ||
+            expandedCmd.startsWith("../")
     }
 
     private fun handleEcho(args: List<String>): BashExecutionResult {
@@ -826,6 +846,75 @@ class BashParserAndInterpreter(
             }
         }
         return BashExecutionResult(stdout = out.toString(), stderr = err.toString(), exitCode = lastCode)
+    }
+
+    private suspend fun evalCaseStatement(
+        tokens: List<LexToken>,
+        session: BashShellState,
+        stdin: String
+    ): BashExecutionResult {
+        val esacIdx = findMatchingKeyword(tokens, "case", "esac")
+        if (esacIdx < 0) return BashExecutionResult(stderr = "bash: syntax error: expected 'esac'", exitCode = 2)
+        val wordTok = (tokens.getOrNull(1) as? LexToken.Word)?.raw
+            ?: return BashExecutionResult(stderr = "bash: syntax error near `case'", exitCode = 2)
+        val inIdx = tokens.indexOfFirst { it is LexToken.Word && it.raw == "in" }
+        if (inIdx < 2 || inIdx >= esacIdx) {
+            return BashExecutionResult(stderr = "bash: syntax error near `in'", exitCode = 2)
+        }
+        val subject = expandWordSingle(wordTok, session)
+        val inner = tokens.subList(inIdx + 1, esacIdx)
+
+        // Parse arms delimited by top-level ;;
+        val arms = mutableListOf<List<LexToken>>()
+        var cur = mutableListOf<LexToken>()
+        var dCase = 0
+        var dIf = 0
+        var dLoop = 0
+        for (tok in inner) {
+            if (tok is LexToken.Word) {
+                when (tok.raw) {
+                    "case" -> dCase++
+                    "esac" -> if (dCase > 0) dCase--
+                    "if" -> dIf++
+                    "fi" -> if (dIf > 0) dIf--
+                    "for", "while", "until" -> dLoop++
+                    "done" -> if (dLoop > 0) dLoop--
+                }
+            }
+            if (tok is LexToken.Op && tok.kind == OpKind.DOUBLE_SEMI && dCase == 0 && dIf == 0 && dLoop == 0) {
+                if (cur.isNotEmpty()) {
+                    arms += cur.toList()
+                    cur.clear()
+                }
+            } else {
+                cur += tok
+            }
+        }
+        if (cur.isNotEmpty()) arms += cur.toList()
+
+        for (rawArm in arms) {
+            val arm = rawArm.dropWhile { it is LexToken.Op && (it.kind == OpKind.NEWLINE || it.kind == OpKind.SEMI) }
+            if (arm.isEmpty()) continue
+            val patStart = if (arm.firstOrNull() is LexToken.Op && (arm.first() as LexToken.Op).kind == OpKind.LPAREN) 1 else 0
+            val rparenIdx = (patStart until arm.size).firstOrNull { idx ->
+                val t = arm[idx]
+                t is LexToken.Op && t.kind == OpKind.RPAREN
+            } ?: continue
+            val patternTokens = arm.subList(patStart, rparenIdx)
+            val bodyTokens = arm.subList(rparenIdx + 1, arm.size)
+
+            val patterns = mutableListOf<String>()
+            for (pt in patternTokens) {
+                if (pt is LexToken.Word) {
+                    patterns += expandWordSingle(pt.raw, session)
+                }
+            }
+            val matched = patterns.any { pat -> globToRegex(pat).matches(subject) }
+            if (matched) {
+                return evalTokenStream(bodyTokens, session, stdin)
+            }
+        }
+        return BashExecutionResult(exitCode = 0)
     }
 
     private fun evalFunctionDef(tokens: List<LexToken>, session: BashShellState): BashExecutionResult {
@@ -1228,6 +1317,7 @@ class BashParserAndInterpreter(
                     while (i < n && input[i] != '\n') i++
                 }
                 c == '\n' -> { tokens += LexToken.Op(OpKind.NEWLINE); i++ }
+                input.startsWith(";;", i) -> { tokens += LexToken.Op(OpKind.DOUBLE_SEMI); i += 2 }
                 c == ';' -> { tokens += LexToken.Op(OpKind.SEMI); i++ }
                 c == '{' -> { tokens += LexToken.Op(OpKind.LBRACE); i++ }
                 c == '}' -> { tokens += LexToken.Op(OpKind.RBRACE); i++ }
@@ -1308,6 +1398,7 @@ class BashParserAndInterpreter(
         var depthBrace = 0
         var depthIf = 0
         var depthLoop = 0
+        var depthCase = 0
 
         for (tok in tokens) {
             if (tok is LexToken.Op) {
@@ -1317,7 +1408,7 @@ class BashParserAndInterpreter(
                     OpKind.LBRACE -> depthBrace++
                     OpKind.RBRACE -> if (depthBrace > 0) depthBrace--
                     OpKind.SEMI, OpKind.NEWLINE -> {
-                        if (depthParen == 0 && depthBrace == 0 && depthIf == 0 && depthLoop == 0) {
+                        if (depthParen == 0 && depthBrace == 0 && depthIf == 0 && depthLoop == 0 && depthCase == 0) {
                             if (current.isNotEmpty()) {
                                 result += current.toList() to false
                                 current.clear()
@@ -1326,7 +1417,7 @@ class BashParserAndInterpreter(
                         }
                     }
                     OpKind.BG -> {
-                        if (depthParen == 0 && depthBrace == 0 && depthIf == 0 && depthLoop == 0) {
+                        if (depthParen == 0 && depthBrace == 0 && depthIf == 0 && depthLoop == 0 && depthCase == 0) {
                             if (current.isNotEmpty()) {
                                 result += current.toList() to true
                                 current.clear()
@@ -1342,6 +1433,8 @@ class BashParserAndInterpreter(
                     "fi" -> if (depthIf > 0) depthIf--
                     "for", "while", "until" -> depthLoop++
                     "done" -> if (depthLoop > 0) depthLoop--
+                    "case" -> depthCase++
+                    "esac" -> if (depthCase > 0) depthCase--
                 }
             }
             current += tok
@@ -1357,6 +1450,7 @@ class BashParserAndInterpreter(
         var depthBrace = 0
         var depthIf = 0
         var depthLoop = 0
+        var depthCase = 0
 
         for (tok in tokens) {
             if (tok is LexToken.Op) {
@@ -1366,7 +1460,7 @@ class BashParserAndInterpreter(
                     OpKind.LBRACE -> depthBrace++
                     OpKind.RBRACE -> if (depthBrace > 0) depthBrace--
                     OpKind.AND_IF, OpKind.OR_IF -> {
-                        if (depthParen == 0 && depthBrace == 0 && depthIf == 0 && depthLoop == 0) {
+                        if (depthParen == 0 && depthBrace == 0 && depthIf == 0 && depthLoop == 0 && depthCase == 0) {
                             result += current.toList() to tok.kind
                             current.clear()
                             continue
@@ -1380,6 +1474,8 @@ class BashParserAndInterpreter(
                     "fi" -> if (depthIf > 0) depthIf--
                     "for", "while", "until" -> depthLoop++
                     "done" -> if (depthLoop > 0) depthLoop--
+                    "case" -> depthCase++
+                    "esac" -> if (depthCase > 0) depthCase--
                 }
             }
             current += tok
@@ -1395,6 +1491,7 @@ class BashParserAndInterpreter(
         var depthBrace = 0
         var depthIf = 0
         var depthLoop = 0
+        var depthCase = 0
         for (tok in tokens) {
             if (tok is LexToken.Op) {
                 when (tok.kind) {
@@ -1402,7 +1499,7 @@ class BashParserAndInterpreter(
                     OpKind.RPAREN -> if (depthParen > 0) depthParen--
                     OpKind.LBRACE -> depthBrace++
                     OpKind.RBRACE -> if (depthBrace > 0) depthBrace--
-                    opKind -> if (depthParen == 0 && depthBrace == 0 && depthIf == 0 && depthLoop == 0) {
+                    opKind -> if (depthParen == 0 && depthBrace == 0 && depthIf == 0 && depthLoop == 0 && depthCase == 0) {
                         result += current.toList()
                         current.clear()
                         continue
@@ -1415,6 +1512,8 @@ class BashParserAndInterpreter(
                     "fi" -> if (depthIf > 0) depthIf--
                     "for", "while", "until" -> depthLoop++
                     "done" -> if (depthLoop > 0) depthLoop--
+                    "case" -> depthCase++
+                    "esac" -> if (depthCase > 0) depthCase--
                 }
             }
             current += tok
@@ -1583,6 +1682,7 @@ class BashParserAndInterpreter(
         is LexToken.Word -> tok.raw
         is LexToken.Op -> when (tok.kind) {
             OpKind.SEMI -> ";"
+            OpKind.DOUBLE_SEMI -> ";;"
             OpKind.NEWLINE -> "\n"
             OpKind.AND_IF -> "&&"
             OpKind.OR_IF -> "||"

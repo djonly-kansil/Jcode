@@ -314,10 +314,10 @@ class JCodeSystemIntegrationTest {
         val sanitizedProjects = container.internalWorkspaceManager.listProjects(".", WorkspaceStorageMode.INTERNAL)
         assertFalse(sanitizedProjects.any { it.name.startsWith("jcode_") })
 
-        // Before pkg install nodejs, node -v at Level 1 requires Level 2 or $PREFIX
+        // Unbundled command not present on $PREFIX/bin or host $PATH must fail honestly with exit code 127 (no fake stub)
         container.pkgManager.uninstall(listOf("nodejs", "nodejs-lts"))
-        val nodeBefore = container.commandEngine.executeWithLevel(
-            commandLine = "node -v",
+        val missingBefore = container.commandEngine.executeWithLevel(
+            commandLine = "jcode_unbundled_node_test -v",
             projectRoot = File(projDir.rootPathOrUri),
             currentDir = container.termuxHomeDir,
             gitAuthorName = "Dev",
@@ -325,11 +325,19 @@ class JCodeSystemIntegrationTest {
             activeLevel = 1,
             scopeMode = com.example.terminal.TerminalScopeMode.TERMUX_SYSTEM
         )
-        assertTrue(nodeBefore.stderr.contains("Level 2") || nodeBefore.stderr.contains("\$PREFIX"))
+        assertEquals(127, missingBefore.exitCode)
+        assertFalse(missingBefore.stdout.contains("v22"))
 
-        // Install nodejs into shared $PREFIX via pkg -> populates jcode_pkg/usr/bin/node and unlocks both terminals
+        // pkg install nodejs tracks package metadata & $PREFIX/lib without creating a fake wrapper script
         val installNode = container.pkgManager.install(listOf("nodejs"))
         assertTrue(installNode.success)
+        assertFalse(File(container.pkgManager.getPrefixBinDir(), "node").exists())
+
+        // Placing a genuine executable in $PREFIX/bin/node resolves `which node` & overrides any host PATH node via ProcessBuilder
+        val realNodeBin = File(container.pkgManager.getPrefixBinDir(), "node").apply {
+            writeText("#!/bin/sh\necho \"v22.real-exec\"\n")
+            setExecutable(true)
+        }
         assertNotNull(container.pkgManager.resolvePrefixBinary("node"))
 
         val nodeTermux = container.commandEngine.executeWithLevel(
@@ -341,7 +349,8 @@ class JCodeSystemIntegrationTest {
             activeLevel = 1,
             scopeMode = com.example.terminal.TerminalScopeMode.TERMUX_SYSTEM
         )
-        assertTrue(nodeTermux.stdout.contains("v22"))
+        assertEquals(0, nodeTermux.exitCode)
+        assertTrue(nodeTermux.stdout.contains("v22.real-exec"))
 
         val nodeProject = container.commandEngine.executeWithLevel(
             commandLine = "node -v",
@@ -352,7 +361,8 @@ class JCodeSystemIntegrationTest {
             activeLevel = 1,
             scopeMode = com.example.terminal.TerminalScopeMode.PROJECT
         )
-        assertTrue(nodeProject.stdout.contains("v22"))
+        assertEquals(0, nodeProject.exitCode)
+        assertTrue(nodeProject.stdout.contains("v22.real-exec"))
 
         // which node points into shared $PREFIX/bin
         val whichNode = container.commandEngine.executeWithLevel(
@@ -364,7 +374,8 @@ class JCodeSystemIntegrationTest {
             activeLevel = 1,
             scopeMode = com.example.terminal.TerminalScopeMode.TERMUX_SYSTEM
         )
-        assertTrue(whichNode.stdout.contains(container.pkgManager.getPrefixBinDir().absolutePath))
+        assertTrue(whichNode.stdout.contains(realNodeBin.absolutePath))
+        realNodeBin.delete()
 
         // Termux navigation (~, $PREFIX) and exitOverlay + rm root protection
         val cdPrefix = container.commandEngine.executeWithLevel(

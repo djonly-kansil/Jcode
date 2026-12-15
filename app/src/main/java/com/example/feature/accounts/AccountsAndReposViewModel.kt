@@ -305,10 +305,12 @@ class AccountsAndReposViewModel(
         safTreeUriString: String? = null,
         createSafSubfolder: Boolean = true,
         openSafAfterClone: Boolean = true,
+        allowLocalFileUrl: Boolean = false,
         onCloned: (ProjectWorkspace) -> Unit
     ) {
         val cleanUrl = TokenRedactor.stripCredentialsFromUrl(remoteUrl)
-        if (!cleanUrl.startsWith("https://") && !cleanUrl.startsWith("http://")) {
+        val isLocal = cleanUrl.startsWith("file:/") || File(cleanUrl).exists()
+        if (!cleanUrl.startsWith("https://") && !cleanUrl.startsWith("http://") && !(allowLocalFileUrl && isLocal)) {
             _uiState.update { it.copy(errorMessage = "Only HTTPS/HTTP clone URLs are supported in base JCode.") }
             return
         }
@@ -357,10 +359,22 @@ class AccountsAndReposViewModel(
                     targetDir = destDir,
                     credentialsProvider = creds,
                     onProgress = { msg -> _uiState.update { it.copy(cloneProgressText = msg) } },
-                    isCancelled = { cloneCancelled }
+                    isCancelled = { cloneCancelled },
+                    allowLocalFileUrl = allowLocalFileUrl && isLocal
                 )
 
                 cloneResult.onSuccess { clonedDir ->
+                    val verifyResult = container.jgitEngine.verifyClonedRepository(clonedDir)
+                    if (verifyResult.isFailure) {
+                        _uiState.update {
+                            it.copy(
+                                isCloning = false,
+                                cloneProgressText = "",
+                                errorMessage = verifyResult.exceptionOrNull()?.message ?: "Cloned repository verification failed."
+                            )
+                        }
+                        return@launch
+                    }
                     if (account != null) {
                         container.credentialStore.bindRemoteToAccount(cleanUrl, account.id)
                     }
@@ -391,27 +405,50 @@ class AccountsAndReposViewModel(
                         container.settingsRepository.addSafWorkspaceUri(targetSafUriStr)
                         container.settingsRepository.unhideProjectId(targetSafUriStr)
 
-                        val displayName = if (createSafSubfolder) safeFolder else (container.safWorkspaceManager.getFolderDisplayName(safUri) ?: safeFolder)
-                        val safWorkspace = container.safWorkspaceManager.getWorkspaceForTreeUri(targetSafUri)
-                        (safWorkspace ?: ProjectWorkspace(
-                            id = targetSafUriStr,
-                            name = displayName,
-                            rootPathOrUri = targetSafUriStr,
-                            isExternalSaf = true,
-                            isGitRepo = true,
-                            storageMode = WorkspaceStorageMode.EXTERNAL_SAF
-                        )).copy(
-                            isGitRepo = true,
-                            displayPath = container.workspaceBridge.formatSafDisplayPath(targetSafUri, displayName)
-                        )
+                        if (openSafAfterClone) {
+                            val displayName = if (createSafSubfolder) safeFolder else (container.safWorkspaceManager.getFolderDisplayName(safUri) ?: safeFolder)
+                            val safWorkspace = container.safWorkspaceManager.getWorkspaceForTreeUri(targetSafUri)
+                            (safWorkspace ?: ProjectWorkspace(
+                                id = targetSafUriStr,
+                                name = displayName,
+                                rootPathOrUri = targetSafUriStr,
+                                isExternalSaf = true,
+                                isGitRepo = true,
+                                storageMode = WorkspaceStorageMode.EXTERNAL_SAF
+                            )).copy(
+                                isGitRepo = true,
+                                displayPath = container.workspaceBridge.formatSafDisplayPath(targetSafUri, displayName)
+                            )
+                        } else {
+                            val internalRoot = container.internalWorkspaceManager.getWorkspacesRoot(effectiveSubdir, WorkspaceStorageMode.INTERNAL)
+                            var internalMirror = File(internalRoot, safeFolder)
+                            if (internalMirror.exists()) {
+                                internalMirror = File(internalRoot, "${safeFolder}_${System.currentTimeMillis() % 10000}")
+                            }
+                            clonedDir.copyRecursively(internalMirror, overwrite = false)
+                            container.settingsRepository.addCustomProjectPath(internalMirror.absolutePath)
+                            container.settingsRepository.unhideProjectId(internalMirror.absolutePath)
+                            ProjectWorkspace(
+                                id = internalMirror.absolutePath,
+                                name = internalMirror.name,
+                                rootPathOrUri = internalMirror.absolutePath,
+                                isExternalSaf = false,
+                                isGitRepo = true,
+                                storageMode = WorkspaceStorageMode.INTERNAL,
+                                displayPath = internalMirror.absolutePath
+                            )
+                        }
                     } else {
+                        container.settingsRepository.addCustomProjectPath(clonedDir.absolutePath)
+                        container.settingsRepository.unhideProjectId(clonedDir.absolutePath)
                         ProjectWorkspace(
                             id = clonedDir.absolutePath,
                             name = clonedDir.name,
                             rootPathOrUri = clonedDir.absolutePath,
                             isExternalSaf = false,
                             isGitRepo = true,
-                            storageMode = storageMode
+                            storageMode = storageMode,
+                            displayPath = clonedDir.absolutePath
                         )
                     }
 

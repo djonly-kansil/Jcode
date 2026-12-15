@@ -79,21 +79,50 @@ class JGitEngine {
             }.mapError()
         }
 
+    fun findGitRepoRoot(dir: File): File? {
+        var cur: File? = runCatching { dir.canonicalFile }.getOrDefault(dir.absoluteFile)
+        while (cur != null) {
+            if (File(cur, ".git").exists()) return cur
+            cur = cur.parentFile
+        }
+        return null
+    }
+
+    private fun openGit(repoDir: File): Git {
+        val root = findGitRepoRoot(repoDir) ?: repoDir
+        return Git.open(root)
+    }
+
     suspend fun cloneRepository(
         remoteUrl: String,
         targetDir: File,
         credentialsProvider: CredentialsProvider?,
         onProgress: (String) -> Unit,
-        isCancelled: () -> Boolean
+        isCancelled: () -> Boolean,
+        allowLocalFileUrl: Boolean = false
     ): Result<File> = withContext(Dispatchers.IO) {
         val cleanUrl = TokenRedactor.stripCredentialsFromUrl(remoteUrl)
+        val localFile = File(cleanUrl)
+        val isLocalUri = cleanUrl.startsWith("file:/") || (allowLocalFileUrl && localFile.exists())
+        val effectiveUri = if (allowLocalFileUrl && localFile.exists() && !cleanUrl.startsWith("file:/")) {
+            localFile.toURI().toString()
+        } else {
+            cleanUrl
+        }
+        val existedNonEmptyBefore = targetDir.exists() && !targetDir.listFiles().isNullOrEmpty()
+        val existedBefore = targetDir.exists()
         runCatching {
-            require(cleanUrl.startsWith("https://") || cleanUrl.startsWith("http://")) {
+            require(
+                cleanUrl.startsWith("https://") ||
+                    cleanUrl.startsWith("http://") ||
+                    (allowLocalFileUrl && isLocalUri)
+            ) {
                 "Only HTTPS/HTTP clone URLs are supported in base JCode."
             }
-            require(!targetDir.exists() || targetDir.listFiles().isNullOrEmpty()) {
+            require(!existedNonEmptyBefore) {
                 "Destination folder '${targetDir.name}' already exists and is not empty."
             }
+            targetDir.parentFile?.mkdirs()
             val monitor = object : ProgressMonitor {
                 override fun start(totalTasks: Int) {}
                 override fun beginTask(title: String?, totalWork: Int) {
@@ -105,27 +134,56 @@ class JGitEngine {
                 override fun showDuration(enabled: Boolean) {}
             }
             Git.cloneRepository()
-                .setURI(cleanUrl)
+                .setURI(effectiveUri)
                 .setDirectory(targetDir)
                 .setCredentialsProvider(credentialsProvider)
                 .setProgressMonitor(monitor)
                 .call()
                 .use { }
+            require(File(targetDir, ".git/HEAD").isFile && File(targetDir, ".git/config").isFile) {
+                "Cloned repository is missing .git metadata."
+            }
             targetDir
         }.onFailure {
-            if (isCancelled() || targetDir.exists()) {
+            if (!existedNonEmptyBefore && (!existedBefore || targetDir.exists())) {
                 runCatching { targetDir.deleteRecursively() }
             }
         }.mapError()
     }
 
-    suspend fun getStatus(repoDir: File): GitStatusSnapshot = withContext(Dispatchers.IO) {
-        val gitDir = File(repoDir, ".git")
-        if (!gitDir.exists()) {
-            return@withContext GitStatusSnapshot(isGitRepo = false, repoName = repoDir.name)
-        }
+    suspend fun verifyClonedRepository(
+        repoDir: File,
+        expectedRemoteUrl: String? = null
+    ): Result<GitStatusSnapshot> = withContext(Dispatchers.IO) {
         runCatching {
-            Git.open(repoDir).use { git ->
+            require(File(repoDir, ".git/HEAD").exists() && File(repoDir, ".git/config").exists()) {
+                "Missing .git/HEAD or .git/config in '${repoDir.name}'."
+            }
+            val status = getStatus(repoDir)
+            require(status.isGitRepo) { "Repository '${repoDir.name}' could not be opened by JGit." }
+            if (!expectedRemoteUrl.isNullOrBlank()) {
+                val origin = status.remotes.firstOrNull { it.name == "origin" }
+                    ?: error("Cloned repository '${repoDir.name}' is missing 'origin' remote.")
+                val normExpected = expectedRemoteUrl.trimEnd('/').removeSuffix(".git")
+                val normActual = origin.fetchUrl.trimEnd('/').removeSuffix(".git")
+                if (normActual.isBlank() || (!normActual.equals(normExpected, ignoreCase = true) && !normActual.endsWith(normExpected))) {
+                    // Also allow normalized file:// comparison
+                    val expectedFileNorm = normExpected.removePrefix("file://").trimStart('/')
+                    val actualFileNorm = normActual.removePrefix("file://").trimStart('/')
+                    require(expectedFileNorm == actualFileNorm) {
+                        "Cloned origin remote mismatch: expected '$expectedRemoteUrl', found '${origin.fetchUrl}'."
+                    }
+                }
+            }
+            status
+        }.mapError()
+    }
+
+    suspend fun getStatus(repoDir: File): GitStatusSnapshot = withContext(Dispatchers.IO) {
+        val effectiveRoot = findGitRepoRoot(repoDir)
+            ?: return@withContext GitStatusSnapshot(isGitRepo = false, repoName = repoDir.name)
+        runCatching {
+            Git.open(effectiveRoot).use { git ->
                 val repo = git.repository
                 val status = git.status().call()
                 val currentBranch = runCatching { repo.branch }.getOrDefault("HEAD")
@@ -238,7 +296,7 @@ class JGitEngine {
         withContext(Dispatchers.IO) {
             runCatching {
                 if (paths.isEmpty()) return@runCatching
-                Git.open(repoDir).use { git ->
+                openGit(repoDir).use { git ->
                     val add = git.add()
                     paths.forEach { add.addFilepattern(it) }
                     add.setUpdate(false).call()
@@ -256,7 +314,7 @@ class JGitEngine {
 
     suspend fun stageAll(repoDir: File): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            Git.open(repoDir).use { git ->
+            openGit(repoDir).use { git ->
                 git.add().addFilepattern(".").call()
                 git.add().setUpdate(true).addFilepattern(".").call()
             }
@@ -268,7 +326,7 @@ class JGitEngine {
         withContext(Dispatchers.IO) {
             runCatching {
                 if (paths.isEmpty()) return@runCatching
-                Git.open(repoDir).use { git ->
+                openGit(repoDir).use { git ->
                     val hasHead = git.repository.resolve("HEAD") != null
                     if (hasHead) {
                         val reset = git.reset()
@@ -286,7 +344,7 @@ class JGitEngine {
 
     suspend fun unstageAll(repoDir: File): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            Git.open(repoDir).use { git ->
+            openGit(repoDir).use { git ->
                 val hasHead = git.repository.resolve("HEAD") != null
                 if (hasHead) {
                     git.reset().setMode(ResetCommand.ResetType.MIXED).call()
@@ -312,7 +370,7 @@ class JGitEngine {
         runCatching {
             val cleanMsg = message.trim()
             require(cleanMsg.isNotEmpty()) { "Commit message cannot be empty." }
-            Git.open(repoDir).use { git ->
+            openGit(repoDir).use { git ->
                 val status = git.status().call()
                 val hasStaged = status.added.isNotEmpty() || status.changed.isNotEmpty() || status.removed.isNotEmpty()
                 require(hasStaged) { "No staged changes to commit." }
@@ -346,7 +404,7 @@ class JGitEngine {
         credentialsProvider: CredentialsProvider?
     ): Result<FetchResultSummary> = withContext(Dispatchers.IO) {
         runCatching {
-            Git.open(repoDir).use { git ->
+            openGit(repoDir).use { git ->
                 val result = git.fetch()
                     .setRemote(remoteName)
                     .setCredentialsProvider(credentialsProvider)
@@ -389,7 +447,7 @@ class JGitEngine {
         credentialsProvider: CredentialsProvider?
     ): Result<PullResultSummary> = withContext(Dispatchers.IO) {
         runCatching {
-            Git.open(repoDir).use { git ->
+            openGit(repoDir).use { git ->
                 val preStatus = git.status().call()
                 if (preStatus.conflicting.isNotEmpty()) {
                     throw IllegalStateException("Resolve existing conflicts before pulling.")
@@ -434,7 +492,7 @@ class JGitEngine {
         credentialsProvider: CredentialsProvider?
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            Git.open(repoDir).use { git ->
+            openGit(repoDir).use { git ->
                 val branch = git.repository.branch
                 val results = git.push()
                     .setRemote(remoteName)
@@ -475,7 +533,7 @@ class JGitEngine {
             runCatching {
                 val clean = branchName.trim()
                 require(clean.isNotEmpty() && !clean.contains(" ")) { "Invalid branch name." }
-                Git.open(repoDir).use { git ->
+                openGit(repoDir).use { git ->
                     if (checkout) {
                         val status = git.status().call()
                         require(!status.hasUncommittedChanges()) {
@@ -493,7 +551,7 @@ class JGitEngine {
     suspend fun renameBranch(repoDir: File, oldName: String, newName: String): Result<Unit> =
         withContext(Dispatchers.IO) {
             runCatching {
-                Git.open(repoDir).use { git ->
+                openGit(repoDir).use { git ->
                     git.branchRename().setOldName(oldName.trim()).setNewName(newName.trim()).call()
                 }
                 Unit
@@ -503,7 +561,7 @@ class JGitEngine {
     suspend fun deleteBranch(repoDir: File, branchName: String, force: Boolean = false): Result<Unit> =
         withContext(Dispatchers.IO) {
             runCatching {
-                Git.open(repoDir).use { git ->
+                openGit(repoDir).use { git ->
                     require(git.repository.branch != branchName) {
                         "Cannot delete the currently checked-out branch."
                     }
@@ -516,7 +574,7 @@ class JGitEngine {
     suspend fun checkoutBranch(repoDir: File, branchName: String): Result<Unit> =
         withContext(Dispatchers.IO) {
             runCatching {
-                Git.open(repoDir).use { git ->
+                openGit(repoDir).use { git ->
                     val status = git.status().call()
                     require(!status.hasUncommittedChanges()) {
                         "Uncommitted changes detected. Commit or stash before checking out '$branchName'."
@@ -540,7 +598,7 @@ class JGitEngine {
     suspend fun mergeBranch(repoDir: File, sourceBranch: String): Result<PullResultSummary> =
         withContext(Dispatchers.IO) {
             runCatching {
-                Git.open(repoDir).use { git ->
+                openGit(repoDir).use { git ->
                     val status = git.status().call()
                     require(!status.hasUncommittedChanges()) {
                         "Commit or stash local changes before merging '$sourceBranch'."
@@ -568,7 +626,7 @@ class JGitEngine {
     suspend fun stashSave(repoDir: File, message: String? = null): Result<Unit> =
         withContext(Dispatchers.IO) {
             runCatching {
-                Git.open(repoDir).use { git ->
+                openGit(repoDir).use { git ->
                     val cmd = git.stashCreate().setIncludeUntracked(true)
                     if (!message.isNullOrBlank()) cmd.setWorkingDirectoryMessage(message)
                     val commit = cmd.call() ?: throw IllegalStateException("No local changes to stash.")
@@ -580,7 +638,7 @@ class JGitEngine {
 
     suspend fun stashPop(repoDir: File): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            Git.open(repoDir).use { git ->
+            openGit(repoDir).use { git ->
                 git.stashApply().setRestoreUntracked(true).call()
                 git.stashDrop().call()
             }
@@ -594,7 +652,7 @@ class JGitEngine {
         strategy: ConflictStrategy
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            Git.open(repoDir).use { git ->
+            openGit(repoDir).use { git ->
                 val stage = if (strategy == ConflictStrategy.MINE) {
                     org.eclipse.jgit.api.CheckoutCommand.Stage.OURS
                 } else {
@@ -613,7 +671,7 @@ class JGitEngine {
     suspend fun getLog(repoDir: File, maxCount: Int = 50): List<GitCommitInfo> =
         withContext(Dispatchers.IO) {
             runCatching {
-                Git.open(repoDir).use { git ->
+                openGit(repoDir).use { git ->
                     if (git.repository.resolve("HEAD") == null) return@use emptyList()
                     val refMap = git.branchList()
                         .setListMode(ListBranchCommand.ListMode.ALL)
@@ -641,7 +699,7 @@ class JGitEngine {
         stagedOnly: Boolean = false
     ): List<GitDiffFile> = withContext(Dispatchers.IO) {
         runCatching {
-            Git.open(repoDir).use { git ->
+            openGit(repoDir).use { git ->
                 val repo = git.repository
                 val out = ByteArrayOutputStream()
                 DiffFormatter(out).use { formatter ->
@@ -682,7 +740,7 @@ class JGitEngine {
     suspend fun getCommitDiff(repoDir: File, commitHash: String): List<GitDiffFile> =
         withContext(Dispatchers.IO) {
             runCatching {
-                Git.open(repoDir).use { git ->
+                openGit(repoDir).use { git ->
                     val repo = git.repository
                     val commitId = ObjectId.fromString(commitHash)
                     RevWalk(repo).use { walk ->
@@ -726,7 +784,7 @@ class JGitEngine {
                 require(cleanUrl.startsWith("https://") || cleanUrl.startsWith("http://") || cleanUrl.startsWith("ssh://") || cleanUrl.startsWith("git@")) {
                     "Enter a valid remote URL."
                 }
-                Git.open(repoDir).use { git ->
+                openGit(repoDir).use { git ->
                     val existing = git.remoteList().call().any { it.name == name }
                     if (existing) {
                         git.remoteSetUrl().setRemoteName(name).setRemoteUri(URIish(cleanUrl)).call()
@@ -741,7 +799,7 @@ class JGitEngine {
     suspend fun removeRemote(repoDir: File, name: String): Result<Unit> =
         withContext(Dispatchers.IO) {
             runCatching {
-                Git.open(repoDir).use { git ->
+                openGit(repoDir).use { git ->
                     git.remoteRemove().setRemoteName(name).call()
                 }
                 Unit
@@ -751,7 +809,7 @@ class JGitEngine {
     suspend fun createTag(repoDir: File, tagName: String, message: String = ""): Result<Unit> =
         withContext(Dispatchers.IO) {
             runCatching {
-                Git.open(repoDir).use { git ->
+                openGit(repoDir).use { git ->
                     git.tag().setName(tagName.trim()).setMessage(message).call()
                 }
                 Unit
@@ -761,7 +819,7 @@ class JGitEngine {
     suspend fun deleteTag(repoDir: File, tagName: String): Result<Unit> =
         withContext(Dispatchers.IO) {
             runCatching {
-                Git.open(repoDir).use { git ->
+                openGit(repoDir).use { git ->
                     git.tagDelete().setTags(tagName.trim()).call()
                 }
                 Unit

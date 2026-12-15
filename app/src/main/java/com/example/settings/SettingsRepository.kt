@@ -31,6 +31,7 @@ class SettingsRepository(private val context: Context) {
         val LINUX_STATE = stringPreferencesKey("linux_module_state_json")
         val HIDDEN_PROJECT_IDS = stringPreferencesKey("hidden_project_ids_json")
         val SHARED_STORAGE_URIS = stringPreferencesKey("shared_storage_uris_json")
+        val CUSTOM_PROJECT_PATHS = stringPreferencesKey("custom_project_paths_json")
     }
 
     val settingsFlow: Flow<IdeSettings> = context.jcodeDataStore.data.map { prefs ->
@@ -59,6 +60,12 @@ class SettingsRepository(private val context: Context) {
 
     val hiddenProjectIdsFlow: Flow<Set<String>> = context.jcodeDataStore.data.map { prefs ->
         prefs[Keys.HIDDEN_PROJECT_IDS]?.let { raw ->
+            runCatching { json.decodeFromString<Set<String>>(raw) }.getOrNull()
+        } ?: emptySet()
+    }
+
+    val customProjectPathsFlow: Flow<Set<String>> = context.jcodeDataStore.data.map { prefs ->
+        prefs[Keys.CUSTOM_PROJECT_PATHS]?.let { raw ->
             runCatching { json.decodeFromString<Set<String>>(raw) }.getOrNull()
         } ?: emptySet()
     }
@@ -151,6 +158,24 @@ class SettingsRepository(private val context: Context) {
                 runCatching { json.decodeFromString<Set<String>>(raw) }.getOrNull()
             } ?: emptySet()
             prefs[Keys.HIDDEN_PROJECT_IDS] = json.encodeToString(current - id)
+        }
+    }
+
+    suspend fun addCustomProjectPath(path: String) {
+        context.jcodeDataStore.edit { prefs ->
+            val current = prefs[Keys.CUSTOM_PROJECT_PATHS]?.let { raw ->
+                runCatching { json.decodeFromString<Set<String>>(raw) }.getOrNull()
+            } ?: emptySet()
+            prefs[Keys.CUSTOM_PROJECT_PATHS] = json.encodeToString(current + path)
+        }
+    }
+
+    suspend fun removeCustomProjectPath(path: String) {
+        context.jcodeDataStore.edit { prefs ->
+            val current = prefs[Keys.CUSTOM_PROJECT_PATHS]?.let { raw ->
+                runCatching { json.decodeFromString<Set<String>>(raw) }.getOrNull()
+            } ?: emptySet()
+            prefs[Keys.CUSTOM_PROJECT_PATHS] = json.encodeToString(current - path)
         }
     }
 

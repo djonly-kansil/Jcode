@@ -2,10 +2,12 @@ package com.example.feature.workspace
 
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -14,6 +16,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -26,11 +29,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.Close
@@ -38,8 +42,6 @@ import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Key
-import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
@@ -59,9 +61,9 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalNavigationDrawer
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.PermanentNavigationDrawer
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -85,14 +87,29 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -168,12 +185,15 @@ fun IdeWorkspaceScreen(
     onToggleBottomPanel: (BottomPanelTab?) -> Unit,
     onUpdateBottomPanelHeight: (Float) -> Unit,
     onRunTerminalCommand: (String) -> Unit,
+    onInterruptTerminal: () -> Unit = {},
+    onTabCompleteTerminal: (String) -> TabCompletionResult = { TabCompletionResult(it) },
     onToggleTerminalLineSelection: (String) -> Unit,
     onSelectAllTerminalLines: () -> Unit,
     onClearTerminalLineSelection: () -> Unit,
     onCopyTerminalAll: () -> Unit,
     onCopyTerminalSelected: () -> Unit,
     onOpenSystemTerminal: () -> Unit,
+    onMinimizeSystemTerminal: () -> Unit = {},
     onCloseSystemTerminal: () -> Unit,
     onToggleSystemTerminalWindowMode: () -> Unit,
     onRunSystemTerminalCommand: (String) -> Unit,
@@ -346,7 +366,11 @@ fun IdeWorkspaceScreen(
                                 Icon(
                                     Icons.Default.Terminal,
                                     contentDescription = strings.openTermuxTerminal,
-                                    tint = if (uiState.isSystemTerminalOpen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                    tint = if (uiState.isSystemTerminalOpen || uiState.isSystemTerminalMinimized) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
                                 )
                             }
                             Box {
@@ -506,7 +530,9 @@ fun IdeWorkspaceScreen(
                         tab = uiState.activeTab,
                         activeProject = uiState.activeProject,
                         bottomPanelOpen = uiState.isBottomPanelOpen,
-                        onToggleBottom = { onToggleBottomPanel(BottomPanelTab.TERMINAL) }
+                        isSystemTerminalMinimized = uiState.isSystemTerminalMinimized,
+                        onToggleBottom = { onToggleBottomPanel(BottomPanelTab.TERMINAL) },
+                        onRestoreSystemTerminal = onOpenSystemTerminal
                     )
 
                     // Collapsible & Draggable Bottom Panel (Project Terminal / Preview Console / Problems)
@@ -522,6 +548,8 @@ fun IdeWorkspaceScreen(
                             onClose = { onToggleBottomPanel(null) },
                             onUpdateHeight = onUpdateBottomPanelHeight,
                             onRunCommand = onRunTerminalCommand,
+                            onInterruptTerminal = onInterruptTerminal,
+                            onTabCompleteTerminal = onTabCompleteTerminal,
                             onToggleTerminalLineSelection = onToggleTerminalLineSelection,
                             onSelectAllTerminalLines = onSelectAllTerminalLines,
                             onClearTerminalLineSelection = onClearTerminalLineSelection,
@@ -565,6 +593,7 @@ fun IdeWorkspaceScreen(
             commandHistory = uiState.systemTerminalCommandHistory,
             terminalFontSizeSp = settings.terminalFontSizeSp,
             onToggleWindowMode = onToggleSystemTerminalWindowMode,
+            onMinimize = onMinimizeSystemTerminal,
             onClose = onCloseSystemTerminal,
             onRunCommand = onRunSystemTerminalCommand,
             onInterrupt = onInterruptSystemTerminal,
@@ -577,7 +606,7 @@ fun IdeWorkspaceScreen(
             onCopyAll = onCopySystemTerminalAll,
             onCopySelected = onCopySystemTerminalSelected,
             onOpenTerminalLevels = {
-                onCloseSystemTerminal()
+                onMinimizeSystemTerminal()
                 onNavigateLinuxModule()
             }
         )
@@ -621,7 +650,9 @@ private fun EditorStatusBar(
     tab: EditorTab?,
     activeProject: ProjectWorkspace?,
     bottomPanelOpen: Boolean,
-    onToggleBottom: () -> Unit
+    isSystemTerminalMinimized: Boolean,
+    onToggleBottom: () -> Unit,
+    onRestoreSystemTerminal: () -> Unit
 ) {
     val strings = LocalAppStrings.current
     val lang = tab?.let { CodeLanguage.fromFileName(it.fileName) }
@@ -649,7 +680,38 @@ private fun EditorStatusBar(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (isSystemTerminalMinimized) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        shape = RoundedCornerShape(6.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(onClick = onRestoreSystemTerminal)
+                            .testTag("terminal_on_indicator")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.primary)
+                            )
+                            Text(
+                                text = strings.terminalOnLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
                 if (lang != null) {
                     Text(
                         text = lang.displayName,
@@ -738,6 +800,8 @@ private fun CollapsibleBottomPanel(
     onClose: () -> Unit,
     onUpdateHeight: (Float) -> Unit,
     onRunCommand: (String) -> Unit,
+    onInterruptTerminal: () -> Unit,
+    onTabCompleteTerminal: (String) -> TabCompletionResult,
     onToggleTerminalLineSelection: (String) -> Unit,
     onSelectAllTerminalLines: () -> Unit,
     onClearTerminalLineSelection: () -> Unit,
@@ -749,15 +813,37 @@ private fun CollapsibleBottomPanel(
 ) {
     val strings = LocalAppStrings.current
     val density = LocalDensity.current
-    var commandText by remember { mutableStateOf("") }
+    var inputField by remember { mutableStateOf(TextFieldValue("")) }
     var historyIndex by remember { mutableIntStateOf(-1) }
+    var ctrlArmed by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
+    val focusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
     val clampedHeightDp = uiState.bottomPanelHeightDp.coerceIn(150f, maxPanelHeightDp)
     val latestHeightDp by rememberUpdatedState(clampedHeightDp)
 
-    LaunchedEffect(uiState.terminalLines.size) {
-        if (uiState.terminalLines.isNotEmpty()) {
-            listState.animateScrollToItem(uiState.terminalLines.lastIndex)
+    val focusInlineInput: () -> Unit = {
+        runCatching {
+            focusRequester.requestFocus()
+            keyboardController?.show()
+        }
+    }
+
+    val submitInlineCommand: (String) -> Unit = { rawText ->
+        val cmd = rawText.replace("\r\n", "\n").trimStart('\n').trimEnd('\n', ' ')
+        if (ctrlArmed && cmd.equals("l", ignoreCase = true)) {
+            onRunCommand("clear")
+        } else {
+            onRunCommand(cmd)
+        }
+        inputField = TextFieldValue("")
+        historyIndex = -1
+        ctrlArmed = false
+    }
+
+    LaunchedEffect(uiState.terminalLines.size, uiState.isBottomPanelOpen, uiState.activeBottomTab) {
+        if (uiState.isBottomPanelOpen && uiState.activeBottomTab == BottomPanelTab.TERMINAL) {
+            listState.animateScrollToItem(uiState.terminalLines.size)
         }
     }
 
@@ -833,6 +919,14 @@ private fun CollapsibleBottomPanel(
 
             when (uiState.activeBottomTab) {
                 BottomPanelTab.TERMINAL -> {
+                    val repoCwdName = uiState.terminalCwdPath.takeIf { it.isNotBlank() }?.let { File(it).name }
+                        ?: uiState.activeProject?.name
+                        ?: "repo"
+
+                    if (uiState.isTerminalRunning) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -857,9 +951,6 @@ private fun CollapsibleBottomPanel(
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                             )
                         }
-                        val repoCwdName = uiState.terminalCwdPath.takeIf { it.isNotBlank() }?.let { File(it).name }
-                            ?: uiState.activeProject?.name
-                            ?: "repo"
                         Surface(
                             color = MaterialTheme.colorScheme.secondaryContainer,
                             shape = RoundedCornerShape(6.dp)
@@ -872,19 +963,100 @@ private fun CollapsibleBottomPanel(
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                             )
                         }
-                        val quickCmds = buildList {
-                            add("pwd")
-                            add("ls")
-                            add("git status")
-                            add("pkg list-installed")
-                            add("jcode lsp status")
-                            add("help")
-                            if (linuxState.activeTerminalLevel >= 2) add("curl -I https://example.com")
-                            if (linuxState.activeTerminalLevel >= 3) add("php -v")
-                            if (linuxState.activeTerminalLevel >= 4) add("clangd")
-                            if (linuxState.activeTerminalLevel >= 5) add("apt list")
-                            add("clear")
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            shape = RoundedCornerShape(6.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable {
+                                    val res = onTabCompleteTerminal(inputField.text)
+                                    inputField = TextFieldValue(res.updatedText, TextRange(res.updatedText.length))
+                                    focusInlineInput()
+                                }
+                        ) {
+                            Text(
+                                text = "TAB",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = JetBrainsMono,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
                         }
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            shape = RoundedCornerShape(6.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable {
+                                    val hist = uiState.terminalCommandHistory
+                                    if (hist.isNotEmpty()) {
+                                        val nextIdx = if (historyIndex == -1) hist.lastIndex else (historyIndex - 1).coerceAtLeast(0)
+                                        historyIndex = nextIdx
+                                        val cmd = hist[nextIdx]
+                                        inputField = TextFieldValue(cmd, TextRange(cmd.length))
+                                    }
+                                    focusInlineInput()
+                                }
+                        ) {
+                            Text(
+                                text = "↑",
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            shape = RoundedCornerShape(6.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable {
+                                    val hist = uiState.terminalCommandHistory
+                                    if (hist.isNotEmpty() && historyIndex != -1) {
+                                        if (historyIndex < hist.lastIndex) {
+                                            historyIndex += 1
+                                            val cmd = hist[historyIndex]
+                                            inputField = TextFieldValue(cmd, TextRange(cmd.length))
+                                        } else {
+                                            historyIndex = -1
+                                            inputField = TextFieldValue("")
+                                        }
+                                    }
+                                    focusInlineInput()
+                                }
+                        ) {
+                            Text(
+                                text = "↓",
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            shape = RoundedCornerShape(6.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable {
+                                    ctrlArmed = false
+                                    inputField = TextFieldValue("")
+                                    onInterruptTerminal()
+                                    focusInlineInput()
+                                }
+                        ) {
+                            Text(
+                                text = "CTRL+C",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = JetBrainsMono,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                        val quickCmds = listOf(
+                            "pwd",
+                            "ls",
+                            "git status",
+                            "pkg list-installed",
+                            "jcode lsp status",
+                            "help",
+                            "clear"
+                        )
                         quickCmds.forEach { shortcut ->
                             Surface(
                                 color = MaterialTheme.colorScheme.surfaceVariant,
@@ -943,109 +1115,162 @@ private fun CollapsibleBottomPanel(
                         }
                     }
 
-                    LazyColumn(
-                        state = listState,
+                    // Direct Terminal Buffer Canvas with Inline Prompt & Cursor (no bottom input box or send button)
+                    Box(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
                             .background(LocalJCodeColors.current.editorBackground)
-                            .padding(horizontal = 10.dp, vertical = 6.dp)
-                    ) {
-                        items(uiState.terminalLines, key = { it.id }) { line ->
-                            val isSelected = line.id in uiState.selectedTerminalLineIds
-                            val color = when (line.kind) {
-                                TerminalLineKind.COMMAND -> MaterialTheme.colorScheme.primary
-                                TerminalLineKind.STDERR -> LocalJCodeColors.current.deleted
-                                TerminalLineKind.INFO -> MaterialTheme.colorScheme.onSurfaceVariant
-                                TerminalLineKind.STDOUT -> MaterialTheme.colorScheme.onSurface
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(4.dp))
-                                    .background(
-                                        if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
-                                        else Color.Transparent
-                                    )
-                                    .clickable { onToggleTerminalLineSelection(line.id) }
-                                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
                             ) {
-                                Text(
-                                    text = line.text,
-                                    fontFamily = JetBrainsMono,
-                                    fontSize = terminalFontSizeSp.sp,
-                                    lineHeight = (terminalFontSizeSp + 5).sp,
-                                    color = color
-                                )
+                                focusInlineInput()
                             }
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        IconButton(
-                            onClick = {
-                                val hist = uiState.terminalCommandHistory
-                                if (hist.isNotEmpty()) {
-                                    val nextIdx = if (historyIndex == -1) hist.lastIndex else (historyIndex - 1).coerceAtLeast(0)
-                                    historyIndex = nextIdx
-                                    commandText = hist[nextIdx]
-                                }
-                            },
-                            enabled = uiState.terminalCommandHistory.isNotEmpty(),
-                            modifier = Modifier.minimumInteractiveComponentSize()
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
                         ) {
-                            Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Previous command")
-                        }
-                        IconButton(
-                            onClick = {
-                                val hist = uiState.terminalCommandHistory
-                                if (hist.isNotEmpty() && historyIndex != -1) {
-                                    if (historyIndex < hist.lastIndex) {
-                                        historyIndex += 1
-                                        commandText = hist[historyIndex]
-                                    } else {
-                                        historyIndex = -1
-                                        commandText = ""
-                                    }
+                            items(uiState.terminalLines, key = { it.id }) { line ->
+                                val isSelected = line.id in uiState.selectedTerminalLineIds
+                                val color = when (line.kind) {
+                                    TerminalLineKind.COMMAND -> MaterialTheme.colorScheme.primary
+                                    TerminalLineKind.STDERR -> LocalJCodeColors.current.deleted
+                                    TerminalLineKind.INFO -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    TerminalLineKind.STDOUT -> MaterialTheme.colorScheme.onSurface
                                 }
-                            },
-                            enabled = historyIndex != -1,
-                            modifier = Modifier.minimumInteractiveComponentSize()
-                        ) {
-                            Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Next command")
-                        }
-                        OutlinedTextField(
-                            value = commandText,
-                            onValueChange = { commandText = it },
-                            placeholder = { Text(strings.terminalPlaceholder) },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                            keyboardActions = KeyboardActions(onSend = {
-                                if (commandText.isNotBlank()) {
-                                    onRunCommand(commandText)
-                                    commandText = ""
-                                    historyIndex = -1
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(
+                                            if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                                            else Color.Transparent
+                                        )
+                                        .clickable {
+                                            if (uiState.selectedTerminalLineIds.isNotEmpty() || line.text.isNotBlank()) {
+                                                onToggleTerminalLineSelection(line.id)
+                                            }
+                                            focusInlineInput()
+                                        }
+                                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                                ) {
+                                    Text(
+                                        text = line.text,
+                                        fontFamily = JetBrainsMono,
+                                        fontSize = terminalFontSizeSp.sp,
+                                        lineHeight = (terminalFontSizeSp + 5).sp,
+                                        color = color
+                                    )
                                 }
-                            }),
-                            modifier = Modifier.weight(1f).testTag("terminal_command_input")
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        IconButton(
-                            onClick = {
-                                if (commandText.isNotBlank()) {
-                                    onRunCommand(commandText)
-                                    commandText = ""
-                                    historyIndex = -1
+                            }
+
+                            item(key = "bottom_active_inline_prompt") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable(
+                                            interactionSource = remember { MutableInteractionSource() },
+                                            indication = null
+                                        ) {
+                                            focusInlineInput()
+                                        }
+                                        .padding(horizontal = 4.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.Top
+                                ) {
+                                    Text(
+                                        text = "$repoCwdName $ ",
+                                        fontFamily = JetBrainsMono,
+                                        fontSize = terminalFontSizeSp.sp,
+                                        lineHeight = (terminalFontSizeSp + 5).sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    BasicTextField(
+                                        value = inputField,
+                                        onValueChange = { next ->
+                                            if (ctrlArmed && next.text.length > inputField.text.length) {
+                                                val addedChar = next.text.lastOrNull()?.lowercaseChar()
+                                                ctrlArmed = false
+                                                when (addedChar) {
+                                                    'c' -> {
+                                                        inputField = TextFieldValue("")
+                                                        onInterruptTerminal()
+                                                    }
+                                                    'l' -> {
+                                                        inputField = TextFieldValue("")
+                                                        onRunCommand("clear")
+                                                    }
+                                                    else -> inputField = next
+                                                }
+                                            } else {
+                                                val addedTrailingNewline = next.text.endsWith('\n') &&
+                                                    next.selection.start == next.text.length &&
+                                                    next.text.length > inputField.text.length
+                                                if (addedTrailingNewline) {
+                                                    submitInlineCommand(next.text.dropLast(1))
+                                                } else {
+                                                    inputField = next
+                                                }
+                                            }
+                                        },
+                                        textStyle = TextStyle(
+                                            fontFamily = JetBrainsMono,
+                                            fontSize = terminalFontSizeSp.sp,
+                                            lineHeight = (terminalFontSizeSp + 5).sp,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        ),
+                                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                        keyboardOptions = KeyboardOptions(
+                                            capitalization = KeyboardCapitalization.None,
+                                            autoCorrectEnabled = false,
+                                            keyboardType = KeyboardType.Ascii,
+                                            imeAction = ImeAction.Done
+                                        ),
+                                        keyboardActions = KeyboardActions(
+                                            onDone = { submitInlineCommand(inputField.text) },
+                                            onSend = { submitInlineCommand(inputField.text) },
+                                            onGo = { submitInlineCommand(inputField.text) }
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .defaultMinSize(minHeight = 28.dp)
+                                            .focusRequester(focusRequester)
+                                            .onPreviewKeyEvent { keyEvent ->
+                                                if (keyEvent.type == KeyEventType.KeyDown) {
+                                                    when {
+                                                        keyEvent.key == Key.Enter -> {
+                                                            submitInlineCommand(inputField.text)
+                                                            true
+                                                        }
+                                                        keyEvent.key == Key.Tab -> {
+                                                            val res = onTabCompleteTerminal(inputField.text)
+                                                            inputField = TextFieldValue(res.updatedText, TextRange(res.updatedText.length))
+                                                            true
+                                                        }
+                                                        keyEvent.isCtrlPressed && keyEvent.key == Key.C -> {
+                                                            inputField = TextFieldValue("")
+                                                            ctrlArmed = false
+                                                            onInterruptTerminal()
+                                                            true
+                                                        }
+                                                        keyEvent.isCtrlPressed && keyEvent.key == Key.L -> {
+                                                            inputField = TextFieldValue("")
+                                                            ctrlArmed = false
+                                                            onRunCommand("clear")
+                                                            true
+                                                        }
+                                                        else -> false
+                                                    }
+                                                } else false
+                                            }
+                                            .testTag("bottom_terminal_inline_input")
+                                    )
                                 }
-                            },
-                            modifier = Modifier.minimumInteractiveComponentSize().testTag("terminal_send_btn")
-                        ) {
-                            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = strings.runCommand)
+                            }
                         }
                     }
                 }

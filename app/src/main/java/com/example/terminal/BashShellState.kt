@@ -2,6 +2,7 @@ package com.example.terminal
 
 import com.example.modules.pkg.TermuxPackageManager
 import kotlinx.coroutines.Job
+import java.io.BufferedWriter
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -78,6 +79,9 @@ class BashShellState(
     @Volatile
     var activeExecutionJob: Job? = null
 
+    @Volatile
+    var activeProcessStdin: BufferedWriter? = null
+
     private val nextJobId = AtomicInteger(1)
     private val nextPid = AtomicInteger(2100)
     val shellPid: Int = 2001
@@ -94,9 +98,22 @@ class BashShellState(
         val prefixAppletsPath = File(prefixBinDir, "applets").absolutePath
         val user = sanitizeUser(gitAuthorName)
 
+        val basePathDirs = mutableListOf(
+            prefixBinDir.absolutePath,
+            prefixAppletsPath,
+            localBinPath,
+            "/system/bin",
+            "/system/xbin"
+        )
+        System.getenv("PATH")
+            ?.split(':')
+            ?.map { it.trim() }
+            ?.filter { it.isNotBlank() && it !in basePathDirs && File(it).isDirectory }
+            ?.let { basePathDirs.addAll(it) }
+
         env["HOME"] = homePath
         env["PREFIX"] = prefixPath
-        env["PATH"] = "${prefixBinDir.absolutePath}:$prefixAppletsPath:$localBinPath:/system/bin:/system/xbin"
+        env["PATH"] = basePathDirs.distinct().joinToString(":")
         env["TMPDIR"] = tmpDir.absolutePath
         env["SHELL"] = "${prefixBinDir.absolutePath}/bash"
         env["TERM"] = "xterm-256color"
@@ -207,14 +224,38 @@ class BashShellState(
         return rec
     }
 
+    fun sendInteractiveInput(line: String): Boolean {
+        val writer = activeProcessStdin ?: return false
+        return runCatching {
+            writer.write(line)
+            writer.newLine()
+            writer.flush()
+            true
+        }.getOrDefault(false)
+    }
+
+    fun isProcessRunning(): Boolean =
+        activeProcesses.isNotEmpty() || activeExecutionJob?.isActive == true
+
     fun interruptForeground() {
         interruptRequested.set(true)
+        runCatching { activeProcessStdin?.close() }
+        activeProcessStdin = null
         activeProcesses.forEach { proc ->
             runCatching { proc.destroyForcibly() }
         }
         activeProcesses.clear()
         activeExecutionJob?.cancel()
         lastExitCode = 130
+    }
+
+    fun cleanupSession() {
+        interruptForeground()
+        backgroundJobs.values.forEach { rec ->
+            rec.job?.cancel()
+            rec.status = BashJobStatus.KILLED
+        }
+        backgroundJobs.clear()
     }
 
     fun forkSubshell(): BashShellState {
