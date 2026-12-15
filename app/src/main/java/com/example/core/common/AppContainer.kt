@@ -15,6 +15,7 @@ import com.example.storage.WorkspaceBridge
 import com.example.storage.ZipBackupManager
 import com.example.terminal.AndroidSharedStorageResolver
 import com.example.terminal.NativeCommandEngine
+import com.example.terminal.TerminalSessionManager
 import com.example.terminal.TermuxEnvironmentInitializer
 import java.io.File
 
@@ -22,6 +23,9 @@ class AppContainer(context: Context) {
     private val appContext = context.applicationContext
     val appFilesDir: File = appContext.filesDir
     val appCacheDir: File = appContext.cacheDir
+    val nativeLibraryDir: File? = appContext.applicationInfo?.nativeLibraryDir
+        ?.takeIf { it.isNotBlank() }
+        ?.let { File(it) }
     val termuxHomeDir: File = File(appFilesDir, "home").apply { mkdirs() }
 
     val settingsRepository = SettingsRepository(appContext)
@@ -49,9 +53,17 @@ class AppContainer(context: Context) {
     val gitProviderClient = GitProviderClient()
     val lspManager = LspServerManager(appFilesDir, settingsRepository)
     val linuxRuntimeManager = LinuxRuntimeManager(appFilesDir, settingsRepository)
-    val pkgManager = TermuxPackageManager(appFilesDir)
+    val pkgManager = TermuxPackageManager(
+        appFilesDir = appFilesDir,
+        nativeLibraryDir = nativeLibraryDir
+    )
     val sharedStorageResolver = AndroidSharedStorageResolver(appContext, termuxHomeDir)
-    val termuxEnvironmentInitializer = TermuxEnvironmentInitializer(appFilesDir, pkgManager).apply {
+    val terminalSessionManager = TerminalSessionManager()
+    val termuxEnvironmentInitializer = TermuxEnvironmentInitializer(
+        appFilesDir = appFilesDir,
+        pkgManager = pkgManager,
+        nativeLibraryDir = nativeLibraryDir
+    ).apply {
         ensureInitialized()
     }
     val commandEngine = NativeCommandEngine(
@@ -63,6 +75,7 @@ class AppContainer(context: Context) {
         termuxHomeDir = termuxHomeDir,
         internalWorkspacesBaseDir = appFilesDir,
         externalAppDataBaseDir = appContext.getExternalFilesDir(null),
-        sharedStorageResolver = sharedStorageResolver
+        sharedStorageResolver = sharedStorageResolver,
+        nativeLibraryDir = nativeLibraryDir
     )
 }

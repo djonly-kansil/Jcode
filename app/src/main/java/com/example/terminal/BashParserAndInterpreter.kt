@@ -1205,6 +1205,7 @@ class BashParserAndInterpreter(
 
         for (r in redirs) {
             val targetPath = if (r.target == "&1") "&1" else expandWordSingle(r.target, session)
+            val isNullSink = isVirtualDevicePath(targetPath)
             when (r.op) {
                 OpKind.REDIR_OUT, OpKind.REDIR_APPEND -> {
                     val append = r.op == OpKind.REDIR_APPEND
@@ -1214,7 +1215,7 @@ class BashParserAndInterpreter(
                         return result.copy(stderr = "bash: $targetPath: ${wr.exceptionOrNull()?.message}", exitCode = 1)
                     }
                     stdout = ""
-                    modified = true
+                    if (!isNullSink) modified = true
                 }
                 OpKind.REDIR_ERR, OpKind.REDIR_ERR_APPEND -> {
                     val append = r.op == OpKind.REDIR_ERR_APPEND
@@ -1224,7 +1225,7 @@ class BashParserAndInterpreter(
                         return result.copy(stderr = "bash: $targetPath: ${wr.exceptionOrNull()?.message}", exitCode = 1)
                     }
                     stderr = ""
-                    modified = true
+                    if (!isNullSink) modified = true
                 }
                 OpKind.REDIR_ERR_TO_OUT -> {
                     if (stderr.isNotEmpty()) {
@@ -1242,7 +1243,7 @@ class BashParserAndInterpreter(
                     }
                     stdout = ""
                     stderr = ""
-                    modified = true
+                    if (!isNullSink) modified = true
                 }
                 else -> Unit
             }
@@ -1250,7 +1251,15 @@ class BashParserAndInterpreter(
         return result.copy(stdout = stdout, stderr = stderr, exitCode = code, filesModified = modified)
     }
 
+    private fun isVirtualDevicePath(rawPath: String): Boolean {
+        val clean = rawPath.trim()
+        return clean in VIRTUAL_DEVICE_PATHS
+    }
+
     private fun readTextFromPath(session: BashShellState, rawPath: String): Result<String> {
+        if (isVirtualDevicePath(rawPath)) {
+            return Result.success("")
+        }
         if (sharedStorage != null && session.scopeMode == TerminalScopeMode.TERMUX_SYSTEM) {
             val v = sharedStorage.canonicalVirtualPath(rawPath, session.cwdPath)
             if (sharedStorage.isSharedStoragePath(v)) {
@@ -1264,6 +1273,9 @@ class BashParserAndInterpreter(
     }
 
     private fun writeTextToPath(session: BashShellState, rawPath: String, text: String, append: Boolean): Result<Unit> {
+        if (isVirtualDevicePath(rawPath)) {
+            return Result.success(Unit)
+        }
         if (sharedStorage != null && session.scopeMode == TerminalScopeMode.TERMUX_SYSTEM) {
             val v = sharedStorage.canonicalVirtualPath(rawPath, session.cwdPath)
             if (sharedStorage.isSharedStoragePath(v)) {
@@ -1279,6 +1291,7 @@ class BashParserAndInterpreter(
     }
 
     private fun pathExists(session: BashShellState, rawPath: String): Boolean {
+        if (isVirtualDevicePath(rawPath)) return true
         if (sharedStorage != null && session.scopeMode == TerminalScopeMode.TERMUX_SYSTEM) {
             val v = sharedStorage.canonicalVirtualPath(rawPath, session.cwdPath)
             if (sharedStorage.isSharedStoragePath(v)) return sharedStorage.exists(v)
@@ -1287,6 +1300,7 @@ class BashParserAndInterpreter(
     }
 
     private fun isRegularFile(session: BashShellState, rawPath: String): Boolean {
+        if (isVirtualDevicePath(rawPath)) return false
         if (sharedStorage != null && session.scopeMode == TerminalScopeMode.TERMUX_SYSTEM) {
             val v = sharedStorage.canonicalVirtualPath(rawPath, session.cwdPath)
             if (sharedStorage.isSharedStoragePath(v)) return sharedStorage.exists(v) && !sharedStorage.isDirectory(v)
@@ -1715,6 +1729,9 @@ class BashParserAndInterpreter(
             "jobs", "fg", "kill", "wait", "echo", "printf", "pwd", "test", "[",
             "true", "false", "local", "read", "sleep", "type", "command", "bash",
             "sh", "clear", "cls", "exit", "return", "break", "continue"
+        )
+        private val VIRTUAL_DEVICE_PATHS = setOf(
+            "/dev/null", "/dev/zero", "/dev/tty", "/dev/stdin", "/dev/stdout", "/dev/stderr"
         )
     }
 }

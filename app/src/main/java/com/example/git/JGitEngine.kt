@@ -167,9 +167,9 @@ class JGitEngine {
                 val normExpected = expectedRemoteUrl.trimEnd('/').removeSuffix(".git")
                 val normActual = origin.fetchUrl.trimEnd('/').removeSuffix(".git")
                 if (normActual.isBlank() || (!normActual.equals(normExpected, ignoreCase = true) && !normActual.endsWith(normExpected))) {
-                    // Also allow normalized file:// comparison
-                    val expectedFileNorm = normExpected.removePrefix("file://").trimStart('/')
-                    val actualFileNorm = normActual.removePrefix("file://").trimStart('/')
+                    // Also allow normalized file:/ / file:/// comparison
+                    val expectedFileNorm = normExpected.removePrefix("file:").trimStart('/')
+                    val actualFileNorm = normActual.removePrefix("file:").trimStart('/')
                     require(expectedFileNorm == actualFileNorm) {
                         "Cloned origin remote mismatch: expected '$expectedRemoteUrl', found '${origin.fetchUrl}'."
                     }

@@ -1,9 +1,16 @@
 package com.example.terminal
 
+import android.Manifest
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
+import android.provider.Settings
+import android.system.Os
+import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
 import java.io.File
 
@@ -15,28 +22,48 @@ data class VirtualStorageEntry(
     val permissions: String
 )
 
+data class StoragePermissionStatus(
+    val hasAllFilesAccess: Boolean,
+    val hasLegacyReadWrite: Boolean,
+    val directSdcardReadable: Boolean,
+    val directSdcardWritable: Boolean,
+    val linkedSafCount: Int,
+    val linkedSafPaths: List<String>,
+    val symlinksActiveCount: Int
+) {
+    val hasDirectPosixAccess: Boolean
+        get() = directSdcardReadable && (hasAllFilesAccess || hasLegacyReadWrite || directSdcardWritable)
+
+    val hasAnyAccess: Boolean
+        get() = hasDirectPosixAccess || linkedSafCount > 0 || directSdcardReadable
+}
+
 /**
  * Resolves and bridges Android shared storage paths (`/sdcard`, `/storage/emulated/0`,
- * `~/storage/shared`, `~/storage/downloads`, `documents`, `pictures`, `movies`, `music`)
- * via direct filesystem access when permitted and persisted SAF DocumentFile trees otherwise.
+ * `~/storage/shared`, `~/storage/downloads`, `documents`, `pictures`, `movies`, `music`).
+ *
+ * Priority model:
+ * 1. Direct POSIX filesystem access when `MANAGE_EXTERNAL_STORAGE` (or legacy permission) is granted.
+ * 2. Persisted Android SAF DocumentFile trees as fallback.
+ * Never fabricates directory existence or entries when permissions are absent.
  */
 class AndroidSharedStorageResolver(
     private val context: Context,
     private val homeDir: File
 ) {
-    private val knownTopFolders = listOf("Download", "Documents", "Pictures", "Movies", "Music")
+    private val storageFolderMapping = linkedMapOf(
+        "shared" to "",
+        "downloads" to "Download",
+        "documents" to "Documents",
+        "pictures" to "Pictures",
+        "movies" to "Movies",
+        "music" to "Music"
+    )
 
     private val storageAliases: Map<String, String>
         get() {
             val homeCanon = runCatching { homeDir.canonicalPath }.getOrElse { homeDir.absolutePath }
-            return linkedMapOf(
-                "$homeCanon/storage/shared" to "",
-                "$homeCanon/storage/downloads" to "Download",
-                "$homeCanon/storage/documents" to "Documents",
-                "$homeCanon/storage/pictures" to "Pictures",
-                "$homeCanon/storage/movies" to "Movies",
-                "$homeCanon/storage/music" to "Music"
-            )
+            return storageFolderMapping.mapKeys { (name, _) -> "$homeCanon/storage/$name" }
         }
 
     @Volatile
@@ -47,6 +74,124 @@ class AndroidSharedStorageResolver(
     }
 
     fun getLinkedSafUris(): List<String> = linkedSafUris
+
+    fun hasAllFilesAccessPermission(): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return runCatching { Environment.isExternalStorageManager() }.getOrDefault(false)
+        }
+        return hasLegacyStoragePermissions()
+    }
+
+    fun hasLegacyStoragePermissions(): Boolean {
+        val readGranted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        ) == PackageManager.PERMISSION_GRANTED
+        val writeGranted = if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q) {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+        return readGranted && writeGranted
+    }
+
+    fun buildAllFilesAccessIntent(): Intent {
+        val pkgUri = Uri.parse("package:${context.packageName}")
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, pkgUri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        } else {
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+    }
+
+    fun resolveExternalStorageRootDir(): File? {
+        val envExt = runCatching { Environment.getExternalStorageDirectory() }.getOrNull()
+        val sdcard = File(CANON_SDCARD)
+        return listOfNotNull(envExt, sdcard).firstOrNull { dir ->
+            runCatching { dir.isDirectory && dir.canRead() }.getOrDefault(false)
+        }
+    }
+
+    fun getStoragePermissionStatus(): StoragePermissionStatus {
+        val allFiles = hasAllFilesAccessPermission()
+        val legacy = hasLegacyStoragePermissions()
+        val extRoot = resolveExternalStorageRootDir()
+        val readable = extRoot != null && runCatching { extRoot.listFiles() != null }.getOrDefault(false)
+        val writable = extRoot != null && runCatching {
+            extRoot.canWrite() && (allFiles || !isAndroidDeviceRuntime() || Build.VERSION.SDK_INT < Build.VERSION_CODES.R)
+        }.getOrDefault(false)
+        val safPaths = linkedSafUris.map { uriStr ->
+            val rel = extractTreeRelativePath(Uri.parse(uriStr))
+            if (rel.isBlank()) CANON_SDCARD else "$CANON_SDCARD/$rel"
+        }
+        val symlinks = countActiveStorageSymlinks()
+        return StoragePermissionStatus(
+            hasAllFilesAccess = allFiles,
+            hasLegacyReadWrite = legacy,
+            directSdcardReadable = readable,
+            directSdcardWritable = writable,
+            linkedSafCount = linkedSafUris.size,
+            linkedSafPaths = safPaths,
+            symlinksActiveCount = symlinks
+        )
+    }
+
+    fun createHomeStorageSymlinks(): Int {
+        val storageDir = File(homeDir, "storage").apply { mkdirs() }
+        val baseTarget = resolveExternalStorageRootDir()?.absolutePath ?: CANON_SDCARD
+        var createdOrLinked = 0
+        for ((aliasName, sub) in storageFolderMapping) {
+            val linkFile = File(storageDir, aliasName)
+            val targetPath = if (sub.isEmpty()) baseTarget else "$baseTarget/$sub"
+
+            val alreadySymlink = runCatching {
+                val lstat = Os.lstat(linkFile.absolutePath)
+                (lstat.st_mode and 0xF000) == 0xA000 // S_IFLNK
+            }.getOrDefault(false)
+            if (alreadySymlink) {
+                createdOrLinked++
+                continue
+            }
+
+            // Non-destructive guard: only replace if absent or completely empty directory placeholder
+            if (linkFile.exists()) {
+                val isEmptyDir = linkFile.isDirectory && (linkFile.list()?.isEmpty() == true)
+                if (!isEmptyDir) continue
+                linkFile.delete()
+            }
+
+            val linked = runCatching {
+                Os.symlink(targetPath, linkFile.absolutePath)
+                true
+            }.getOrDefault(false)
+
+            if (linked) {
+                createdOrLinked++
+            } else if (!linkFile.exists()) {
+                linkFile.mkdirs()
+            }
+        }
+        return createdOrLinked
+    }
+
+    private fun countActiveStorageSymlinks(): Int {
+        val storageDir = File(homeDir, "storage")
+        if (!storageDir.isDirectory) return 0
+        return storageFolderMapping.keys.count { name ->
+            val f = File(storageDir, name)
+            runCatching {
+                val lstat = Os.lstat(f.absolutePath)
+                (lstat.st_mode and 0xF000) == 0xA000
+            }.getOrDefault(false)
+        }
+    }
 
     fun canonicalVirtualPath(rawPath: String, cwdVirtualPath: String? = null): String {
         val homeCanon = runCatching { homeDir.canonicalPath }.getOrElse { homeDir.absolutePath }
@@ -59,7 +204,6 @@ class AndroidSharedStorageResolver(
             else -> "$homeCanon/$trimmed"
         }
 
-        // Normalize '.' and '..' segments
         val parts = mutableListOf<String>()
         raw.split('/').forEach { seg ->
             when (seg) {
@@ -70,13 +214,11 @@ class AndroidSharedStorageResolver(
         }
         val normalized = "/" + parts.joinToString("/")
 
-        // Normalize /sdcard -> /storage/emulated/0
         if (normalized == "/sdcard") return CANON_SDCARD
         if (normalized.startsWith("/sdcard/")) {
             return "$CANON_SDCARD/${normalized.removePrefix("/sdcard/")}"
         }
 
-        // Normalize ~/storage/* aliases
         for ((aliasPrefix, sub) in storageAliases) {
             if (normalized == aliasPrefix) {
                 return if (sub.isEmpty()) CANON_SDCARD else "$CANON_SDCARD/$sub"
@@ -87,7 +229,6 @@ class AndroidSharedStorageResolver(
             }
         }
 
-        // Also map Environment.getExternalStorageDirectory() if different (e.g. Robolectric shadow)
         val envExt = runCatching { Environment.getExternalStorageDirectory()?.canonicalPath }.getOrNull()
         if (!envExt.isNullOrBlank() && envExt != CANON_SDCARD) {
             if (normalized == envExt) return CANON_SDCARD
@@ -113,17 +254,36 @@ class AndroidSharedStorageResolver(
     }
 
     fun resolveDirectOsFile(rawOrCanonicalPath: String): File? {
+        val status = getStoragePermissionStatus()
         val rel = relativeFromSdcard(rawOrCanonicalPath)
         val candidates = buildList {
             runCatching { Environment.getExternalStorageDirectory() }.getOrNull()?.let { ext ->
                 add(if (rel.isBlank()) ext else File(ext, rel))
             }
-            val direct = File(if (rel.isBlank()) CANON_SDCARD else "$CANON_SDCARD/$rel")
-            add(direct)
+            add(File(if (rel.isBlank()) CANON_SDCARD else "$CANON_SDCARD/$rel"))
         }.distinctBy { it.absolutePath }
+
         return candidates.firstOrNull { f ->
-            runCatching { f.exists() && f.canRead() }.getOrDefault(false)
+            val existsAndReadable = runCatching { f.exists() && f.canRead() }.getOrDefault(false)
+            if (!existsAndReadable) return@firstOrNull false
+            if (!isAndroidDeviceRuntime()) true
+            else status.hasAllFilesAccess || status.hasLegacyReadWrite || f.list() != null || f.isFile
         }
+    }
+
+    fun resolveDirectOsFileForWrite(rawOrCanonicalPath: String): File? {
+        val status = getStoragePermissionStatus()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !status.hasAllFilesAccess) {
+            return null
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R && !status.hasLegacyReadWrite) {
+            return null
+        }
+        val rel = relativeFromSdcard(rawOrCanonicalPath)
+        val envExt = runCatching { Environment.getExternalStorageDirectory() }.getOrNull()
+        val root = envExt?.takeIf { it.isDirectory } ?: File(CANON_SDCARD).takeIf { it.isDirectory } ?: return null
+        if (!root.canWrite() && !status.hasAllFilesAccess) return null
+        return if (rel.isBlank()) root else File(root, rel)
     }
 
     fun findSafDocument(rawOrCanonicalPath: String): DocumentFile? {
@@ -134,7 +294,6 @@ class AndroidSharedStorageResolver(
             val doc = DocumentFile.fromTreeUri(context, uri)
             if (doc != null && doc.exists()) Triple(uri, treeRel, doc) else null
         }
-        // Match deepest mounted SAF root first
         val sortedRoots = safRoots.sortedByDescending { it.second.length }
         for ((_, rootRel, rootDoc) in sortedRoots) {
             if (rootRel.isEmpty()) {
@@ -161,12 +320,10 @@ class AndroidSharedStorageResolver(
         val canonical = canonicalVirtualPath(rawOrCanonicalPath)
         if (!isSharedStoragePath(canonical)) return false
         val rel = relativeFromSdcard(canonical)
-        if (rel.isEmpty()) return true
-        if (knownTopFolders.any { it.equals(rel, ignoreCase = false) }) return true
         if (resolveDirectOsFile(canonical) != null) return true
         if (findSafDocument(canonical) != null) return true
-        // Check if it's an ancestor directory of a mounted SAF URI
         val safMountedPaths = linkedSafUris.map { extractTreeRelativePath(Uri.parse(it)) }
+        if (rel.isEmpty() && linkedSafUris.isNotEmpty()) return true
         return safMountedPaths.any { it == rel || it.startsWith("$rel/") }
     }
 
@@ -174,11 +331,10 @@ class AndroidSharedStorageResolver(
         val canonical = canonicalVirtualPath(rawOrCanonicalPath)
         if (!isSharedStoragePath(canonical)) return false
         val rel = relativeFromSdcard(canonical)
-        if (rel.isEmpty()) return true
-        if (knownTopFolders.any { it == rel }) return true
         resolveDirectOsFile(canonical)?.let { return it.isDirectory }
         findSafDocument(canonical)?.let { return it.isDirectory }
         val safMountedPaths = linkedSafUris.map { extractTreeRelativePath(Uri.parse(it)) }
+        if (rel.isEmpty() && linkedSafUris.isNotEmpty()) return true
         return safMountedPaths.any { it == rel || it.startsWith("$rel/") }
     }
 
@@ -186,22 +342,7 @@ class AndroidSharedStorageResolver(
         val canonical = canonicalVirtualPath(rawOrCanonicalPath)
         val rel = relativeFromSdcard(canonical)
 
-        // 1. Try SAF tree first if mounted for this exact path or subtree
-        val safDoc = findSafDocument(canonical)
-        if (safDoc != null && safDoc.isDirectory) {
-            val entries = safDoc.listFiles().map { child ->
-                VirtualStorageEntry(
-                    name = child.name ?: "unnamed",
-                    isDirectory = child.isDirectory,
-                    sizeBytes = if (child.isFile) child.length() else 0L,
-                    lastModifiedMillis = child.lastModified(),
-                    permissions = if (child.isDirectory) "drwxrwx---" else "-rw-rw----"
-                )
-            }
-            return Result.success(entries.sortedWith(compareBy<VirtualStorageEntry> { !it.isDirectory }.thenBy { it.name.lowercase() }))
-        }
-
-        // 2. Try direct OS directory if readable
+        // 1. Direct POSIX filesystem access first when All Files Access / legacy / direct readable dir exists
         val directDir = resolveDirectOsFile(canonical)
         if (directDir != null && directDir.isDirectory) {
             val osFiles = directDir.listFiles()
@@ -214,51 +355,60 @@ class AndroidSharedStorageResolver(
                         lastModifiedMillis = f.lastModified(),
                         permissions = formatPerms(f)
                     )
-                }.toMutableList()
-                // At /storage/emulated/0 root, ensure standard Android media folders appear cleanly
-                if (rel.isEmpty()) {
-                    knownTopFolders.forEach { folder ->
-                        if (entries.none { it.name == folder }) {
-                            entries += VirtualStorageEntry(folder, true, 4096L, System.currentTimeMillis(), "drwxrwx---")
-                        }
-                    }
                 }
-                return Result.success(entries.sortedWith(compareBy<VirtualStorageEntry> { !it.isDirectory }.thenBy { it.name.lowercase() }))
+                return Result.success(
+                    entries.sortedWith(compareBy<VirtualStorageEntry> { !it.isDirectory }.thenBy { it.name.lowercase() })
+                )
             }
         }
 
-        // 3. Fallback for /storage/emulated/0 root & known folders when Android Scoped Storage blocks direct readdir
-        if (rel.isEmpty()) {
-            val fallback = linkedMapOf<String, VirtualStorageEntry>()
-            knownTopFolders.forEach { folder ->
-                fallback[folder] = VirtualStorageEntry(folder, true, 4096L, System.currentTimeMillis(), "drwxrwx---")
+        // 2. Fallback to persisted SAF tree for this exact path or subtree
+        val safDoc = findSafDocument(canonical)
+        if (safDoc != null && safDoc.isDirectory) {
+            val entries = safDoc.listFiles().map { child ->
+                VirtualStorageEntry(
+                    name = child.name ?: "unnamed",
+                    isDirectory = child.isDirectory,
+                    sizeBytes = if (child.isFile) child.length() else 0L,
+                    lastModifiedMillis = child.lastModified(),
+                    permissions = if (child.isDirectory) "drwxrwx---" else "-rw-rw----"
+                )
             }
-            linkedSafUris.forEach { uriStr ->
+            return Result.success(
+                entries.sortedWith(compareBy<VirtualStorageEntry> { !it.isDirectory }.thenBy { it.name.lowercase() })
+            )
+        }
+
+        // 3. Ancestor exposure only for mounted SAF subtrees (never fake ungranted directories)
+        if (rel.isEmpty() && linkedSafUris.isNotEmpty()) {
+            val safTop = linkedSafUris.mapNotNull { uriStr ->
                 val treeRel = extractTreeRelativePath(Uri.parse(uriStr))
-                val top = treeRel.substringBefore('/').takeIf { it.isNotBlank() }
-                if (top != null) {
-                    fallback[top] = VirtualStorageEntry(top, true, 4096L, System.currentTimeMillis(), "drwxrwx---")
-                }
+                treeRel.substringBefore('/').takeIf { it.isNotBlank() }
+            }.distinct()
+            if (safTop.isNotEmpty()) {
+                return Result.success(
+                    safTop.sorted().map { VirtualStorageEntry(it, true, 4096L, System.currentTimeMillis(), "drwxrwx---") }
+                )
             }
-            return Result.success(fallback.values.sortedBy { it.name.lowercase() })
         }
-
-        // If rel is a known ancestor of a linked SAF folder, expose the next path segment
         val safChildren = linkedSafUris.mapNotNull { uriStr ->
             val treeRel = extractTreeRelativePath(Uri.parse(uriStr))
-            if (treeRel.startsWith("$rel/")) {
+            if (rel.isNotEmpty() && treeRel.startsWith("$rel/")) {
                 treeRel.removePrefix("$rel/").substringBefore('/')
             } else null
         }.distinct()
         if (safChildren.isNotEmpty()) {
             return Result.success(
-                safChildren.map { VirtualStorageEntry(it, true, 4096L, System.currentTimeMillis(), "drwxrwx---") }
+                safChildren.sorted().map { VirtualStorageEntry(it, true, 4096L, System.currentTimeMillis(), "drwxrwx---") }
             )
         }
 
-        if (knownTopFolders.any { it == rel }) {
+        val status = getStoragePermissionStatus()
+        if (!status.hasAnyAccess) {
             return Result.failure(
-                IllegalStateException("Folder '$canonical' requires Android SAF access. Run 'termux-setup-storage' to grant folder access.")
+                IllegalStateException(
+                    "Permission denied accessing '$canonical'. Grant All Files Access (MANAGE_EXTERNAL_STORAGE) or run 'jcode-setup-storage' to link SAF."
+                )
             )
         }
         return Result.failure(IllegalStateException("ls: cannot access '$canonical': No such file or directory"))
@@ -266,6 +416,10 @@ class AndroidSharedStorageResolver(
 
     fun readBytes(rawOrCanonicalPath: String): Result<ByteArray> {
         val canonical = canonicalVirtualPath(rawOrCanonicalPath)
+        val direct = resolveDirectOsFile(canonical)
+        if (direct != null && direct.isFile) {
+            return runCatching { direct.readBytes() }
+        }
         findSafDocument(canonical)?.let { doc ->
             if (!doc.isFile) return Result.failure(IllegalStateException("'$canonical': Is a directory"))
             return runCatching {
@@ -273,15 +427,20 @@ class AndroidSharedStorageResolver(
                     ?: error("Cannot read SAF file '$canonical'.")
             }
         }
-        val direct = resolveDirectOsFile(canonical)
-        if (direct != null && direct.isFile) {
-            return runCatching { direct.readBytes() }
-        }
-        return Result.failure(IllegalStateException("'$canonical': No such file or run 'termux-setup-storage' to grant SAF access."))
+        return Result.failure(
+            IllegalStateException("'$canonical': Permission denied or no such file. Grant All Files Access or run 'jcode-setup-storage'.")
+        )
     }
 
     fun writeBytes(rawOrCanonicalPath: String, bytes: ByteArray, append: Boolean = false): Result<Unit> {
         val canonical = canonicalVirtualPath(rawOrCanonicalPath)
+        val osTarget = resolveDirectOsFileForWrite(canonical)
+        if (osTarget != null) {
+            return runCatching {
+                osTarget.parentFile?.mkdirs()
+                if (append) osTarget.appendBytes(bytes) else osTarget.writeBytes(bytes)
+            }
+        }
         val existingDoc = findSafDocument(canonical)
         if (existingDoc != null) {
             return runCatching {
@@ -298,42 +457,28 @@ class AndroidSharedStorageResolver(
                     ?: error("Failed writing '$name' to SAF storage.")
             }
         }
-        val rel = relativeFromSdcard(canonical)
-        val extRoot = runCatching { Environment.getExternalStorageDirectory() }.getOrNull()
-        val osTarget = if (extRoot != null && extRoot.canWrite()) {
-            if (rel.isBlank()) extRoot else File(extRoot, rel)
-        } else {
-            val f = File(canonical)
-            if (f.parentFile?.canWrite() == true) f else null
-        }
-        if (osTarget != null) {
-            return runCatching {
-                osTarget.parentFile?.mkdirs()
-                if (append) osTarget.appendBytes(bytes) else osTarget.writeBytes(bytes)
-            }
-        }
         return Result.failure(
-            IllegalStateException("Permission denied for '$canonical'. Run 'termux-setup-storage' to grant SAF folder access.")
+            IllegalStateException("Permission denied for '$canonical'. Grant All Files Access or run 'jcode-setup-storage' for SAF.")
         )
     }
 
     fun makeDirectory(rawOrCanonicalPath: String): Result<Unit> {
         val canonical = canonicalVirtualPath(rawOrCanonicalPath)
         if (exists(canonical)) return Result.failure(IllegalStateException("mkdir: '$canonical': File exists"))
+        val osTarget = resolveDirectOsFileForWrite(canonical)
+        if (osTarget != null) {
+            return if (osTarget.exists() || osTarget.mkdirs()) Result.success(Unit)
+            else Result.failure(IllegalStateException("mkdir: failed to create '$canonical'"))
+        }
         findSafParentForCreate(canonical)?.let { (parentDoc, name) ->
             return runCatching {
                 parentDoc.createDirectory(name) ?: error("Failed creating folder '$name' in SAF storage.")
                 Unit
             }
         }
-        val rel = relativeFromSdcard(canonical)
-        val extRoot = runCatching { Environment.getExternalStorageDirectory() }.getOrNull()
-        val osTarget = if (extRoot != null && extRoot.canWrite()) File(extRoot, rel) else File(canonical)
-        if (osTarget.parentFile?.canWrite() == true || osTarget.mkdirs()) {
-            return if (osTarget.exists() || osTarget.mkdirs()) Result.success(Unit)
-            else Result.failure(IllegalStateException("mkdir: failed to create '$canonical'"))
-        }
-        return Result.failure(IllegalStateException("mkdir: '$canonical' requires SAF access. Run 'termux-setup-storage'."))
+        return Result.failure(
+            IllegalStateException("mkdir: '$canonical' denied. Grant All Files Access or run 'jcode-setup-storage'.")
+        )
     }
 
     fun deleteEntry(rawOrCanonicalPath: String): Result<Unit> {
@@ -341,34 +486,37 @@ class AndroidSharedStorageResolver(
         if (canonical == CANON_SDCARD) {
             return Result.failure(IllegalStateException("rm: refusing to remove /storage/emulated/0"))
         }
-        findSafDocument(canonical)?.let { doc ->
-            return if (doc.delete()) Result.success(Unit)
-            else Result.failure(IllegalStateException("rm: failed deleting '$canonical'"))
-        }
-        val direct = resolveDirectOsFile(canonical)
+        val direct = resolveDirectOsFileForWrite(canonical)
         if (direct != null && direct.exists()) {
             return if (direct.deleteRecursively()) Result.success(Unit)
             else Result.failure(IllegalStateException("rm: failed deleting '$canonical'"))
         }
-        return Result.failure(IllegalStateException("rm: cannot remove '$canonical': No such file or directory"))
+        findSafDocument(canonical)?.let { doc ->
+            return if (doc.delete()) Result.success(Unit)
+            else Result.failure(IllegalStateException("rm: failed deleting '$canonical'"))
+        }
+        return Result.failure(IllegalStateException("rm: cannot remove '$canonical': No such file or directory or permission denied"))
     }
 
     fun formatStorageSummary(): String = buildString {
-        appendLine("Android Shared Storage Integration (SAF + Scoped Storage):")
-        appendLine("  /sdcard            -> $CANON_SDCARD")
-        appendLine("  ~/storage/shared   -> $CANON_SDCARD")
-        appendLine("  ~/storage/downloads-> $CANON_SDCARD/Download")
-        appendLine("  ~/storage/documents-> $CANON_SDCARD/Documents")
-        appendLine("  ~/storage/pictures -> $CANON_SDCARD/Pictures")
-        appendLine("  ~/storage/movies   -> $CANON_SDCARD/Movies")
-        appendLine("  ~/storage/music    -> $CANON_SDCARD/Music")
+        val status = getStoragePermissionStatus()
+        appendLine("Android Shared Storage Status:")
+        appendLine("  All Files Access (MANAGE_EXTERNAL_STORAGE): ${if (status.hasAllFilesAccess) "GRANTED" else "NOT GRANTED"}")
+        appendLine("  Legacy Read/Write Permission: ${if (status.hasLegacyReadWrite) "GRANTED" else "NOT GRANTED"}")
+        appendLine("  Direct /storage/emulated/0: read=${status.directSdcardReadable}, write=${status.directSdcardWritable}")
+        appendLine("  ~/storage symlinks (${status.symlinksActiveCount}/6 active):")
+        appendLine("    /sdcard             -> $CANON_SDCARD")
+        storageFolderMapping.forEach { (alias, sub) ->
+            val target = if (sub.isEmpty()) CANON_SDCARD else "$CANON_SDCARD/$sub"
+            appendLine("    ~/storage/${alias.padEnd(9)} -> $target")
+        }
         if (linkedSafUris.isEmpty()) {
-            append("Linked SAF trees: (none yet — run 'termux-setup-storage' to grant folder access)")
+            append("  SAF Fallback Trees: (none linked)")
         } else {
-            appendLine("Linked SAF trees (${linkedSafUris.size}):")
+            appendLine("  SAF Fallback Trees (${linkedSafUris.size}):")
             linkedSafUris.forEach { uriStr ->
                 val rel = extractTreeRelativePath(Uri.parse(uriStr))
-                appendLine("  ✓ $CANON_SDCARD/${rel.ifBlank { "" }}")
+                appendLine("    - $CANON_SDCARD${if (rel.isBlank()) "" else "/$rel"}")
             }
         }
     }.trim()

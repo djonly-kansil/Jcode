@@ -47,7 +47,8 @@ internal class TermuxUnixTools(
     private val pkgManager: TermuxPackageManager?,
     private val lspManager: LspServerManager?,
     private val linuxRuntimeManager: LinuxRuntimeManager?,
-    private val sharedStorage: AndroidSharedStorageResolver?
+    private val sharedStorage: AndroidSharedStorageResolver?,
+    private val nativeLibraryDir: File? = null
 ) {
 
     data class ExecutionContext(
@@ -68,8 +69,6 @@ internal class TermuxUnixTools(
         ctx: ExecutionContext
     ): BashExecutionResult {
         val mergedEnv = LinkedHashMap<String, String>(session.env).apply { putAll(envOverrides) }
-        val userName = mergedEnv["GIT_AUTHOR_NAME"] ?: mergedEnv["USER"] ?: "jcode"
-        val userEmail = mergedEnv["GIT_AUTHOR_EMAIL"] ?: "developer@jcode.local"
 
         return when (cmd) {
             "ls" -> handleLs(args, session, ctx)
@@ -114,47 +113,32 @@ internal class TermuxUnixTools(
             "unzip" -> handleUnzip(args, session, ctx)
             "curl" -> handleCurl(args, session, ctx)
             "wget" -> handleWget(args, session, ctx)
-            "git" -> {
-                val cwdFile = resolveDirFile(session.cwdPath, ctx.projectRoot)
-                val gitRoot = if (ctx.scopeMode == TerminalScopeMode.PROJECT) {
-                    ctx.projectRoot
-                } else {
-                    findGitRootUpwards(cwdFile, ctx.allowedRoots) ?: cwdFile
-                }
-                CommandGitHandler.handleGit(
-                    jgitEngine = jgitEngine,
-                    credentialStore = credentialStore,
-                    root = gitRoot,
-                    gitArgs = args,
-                    authorName = userName,
-                    authorEmail = userEmail,
-                    cwd = cwdFile
-                ).toBashResult()
-            }
-            "ssh" -> handleSsh(args, session)
+            "git" -> handleNativeGit(args, stdin, session, mergedEnv, ctx)
             "ssh-keygen" -> {
                 val sshTarget = if (ctx.scopeMode == TerminalScopeMode.TERMUX_SYSTEM) session.homeDir else ctx.projectRoot
                 CommandToolHandlers.handleSshKeygen(sshTarget).toBashResult()
             }
             "nano", "vim", "vi" -> handleEditorOpen(cmd, args, session, ctx)
-            "termux-setup-storage" -> handleTermuxSetupStorage(args, session)
+            "termux-setup-storage", "jcode-setup-storage" -> handleTermuxSetupStorage(args, session)
             "pkg" -> CommandToolHandlers.handlePkgCommand(pkgManager, args).toBashResult()
-            "apt", "apt-get" -> handleApt(cmd, args, ctx)
-            "dpkg" -> handleDpkg(args, ctx)
+            "apt", "apt-get" -> handleApt(args)
+            "dpkg" -> handleDpkg(args, session, ctx)
             "jcode" -> CommandToolHandlers.handleJcodeCommand(lspManager, ctx.workspaceId, args).toBashResult()
             "level" -> BashExecutionResult(stdout = buildLevelStatus(ctx.activeLevel, ctx.scopeMode))
             "help" -> BashExecutionResult(stdout = buildHelpText(ctx.activeLevel, ctx.scopeMode))
-            "make" -> handleMake(session, ctx)
-            "proot" ->
-                requireLevel(ctx.activeLevel, 5, cmd) { CommandToolHandlers.handleLevel5Linux(linuxRuntimeManager, cmd, args).toBashResult() }
             else -> executeFallbackBinaryOrScript(cmd, args, stdin, session, mergedEnv, ctx)
         }
     }
 
     // ===== Path Resolution & Storage Bridge =====
 
+    fun isVirtualDevicePath(rawPath: String): Boolean =
+        rawPath.trim() in VIRTUAL_DEVICE_PATHS
+
     fun resolvePathString(session: BashShellState, rawPath: String, ctx: ExecutionContext): String {
         val trimmed = rawPath.trim()
+        if (trimmed in VIRTUAL_DEVICE_PATHS) return trimmed
+
         val homeCanon = session.homeDir.canonicalPath
         val prefixCanon = session.prefixDir.canonicalPath
         val expanded = when {
@@ -193,13 +177,16 @@ internal class TermuxUnixTools(
     }
 
     fun isPathPermitted(resolvedPath: String, ctx: ExecutionContext): Boolean {
+        if (isVirtualDevicePath(resolvedPath)) return true
         if (ctx.scopeMode == TerminalScopeMode.TERMUX_SYSTEM && sharedStorage?.isSharedStoragePath(resolvedPath) == true) {
             return true
         }
-        val target = File(resolvedPath).canonicalPath
+        val targetRaw = runCatching { File(resolvedPath).canonicalPath }.getOrDefault(resolvedPath)
+        val targetCanon = TermuxEnvironmentInitializer.canonicalTermuxAppPath(targetRaw)
         return ctx.allowedRoots.any { root ->
-            val rootPath = root.canonicalPath
-            target == rootPath || target.startsWith(rootPath + File.separator)
+            val rootRaw = runCatching { root.canonicalPath }.getOrDefault(root.absolutePath)
+            val rootCanon = TermuxEnvironmentInitializer.canonicalTermuxAppPath(rootRaw)
+            targetCanon == rootCanon || targetCanon.startsWith(rootCanon + File.separator)
         }
     }
 
@@ -212,6 +199,7 @@ internal class TermuxUnixTools(
         sharedStorage?.isSharedStoragePath(path) == true
 
     private fun readFileTextVirtual(path: String): Result<String> {
+        if (isVirtualDevicePath(path)) return Result.success("")
         if (isSharedPath(path) && sharedStorage != null) {
             return sharedStorage.readBytes(path).map { it.toString(Charsets.UTF_8) }
         }
@@ -223,6 +211,7 @@ internal class TermuxUnixTools(
     }
 
     private fun writeFileBytesVirtual(path: String, bytes: ByteArray, append: Boolean = false): Result<Unit> {
+        if (isVirtualDevicePath(path)) return Result.success(Unit)
         if (isSharedPath(path) && sharedStorage != null) {
             return sharedStorage.writeBytes(path, bytes, append)
         }
@@ -1804,45 +1793,31 @@ internal class TermuxUnixTools(
         }
     }
 
-    private fun handleSsh(args: List<String>, session: BashShellState): BashExecutionResult {
-        if (args.contains("-V")) {
-            return BashExecutionResult(stdout = "OpenSSH_9.9p1, OpenSSL 3.3.2 (JCode Android/Bionic)")
-        }
-        var port = 22
-        var target: String? = null
-        var i = 0
-        while (i < args.size) {
-            val a = args[i]
-            when {
-                a == "-p" && i + 1 < args.size -> port = args[++i].toIntOrNull() ?: 22
-                !a.startsWith("-") && target == null -> target = a
-            }
-            i++
-        }
-        val hostSpec = target ?: return BashExecutionResult(
-            stderr = "usage: ssh [-p port] [-V] [user@]hostname\nTip: Use 'ssh-keygen' for keys in ~/.ssh/id_rsa.pub.",
-            exitCode = 255
-        )
-        val host = hostSpec.substringAfter('@').substringBefore(':')
-        return runCatching {
-            Socket().use { sock ->
-                sock.connect(InetSocketAddress(host, port), 3000)
-                sock.soTimeout = 2000
-                val banner = runCatching {
-                    sock.getInputStream().bufferedReader().readLine().orEmpty()
-                }.getOrDefault("")
-                val keyNote = if (File(session.homeDir, ".ssh/id_rsa.pub").isFile) "~/.ssh/id_rsa.pub available." else "No ~/.ssh/id_rsa.pub yet."
-                BashExecutionResult(
-                    stderr = "Connected to $host:$port (${banner.ifBlank { "SSH endpoint reachable" }}), $keyNote Interactive PTY SSH sessions are not supported on Android without native NDK/JNI PTY; use JGit HTTPS/PAT for Git remotes.",
-                    exitCode = 255
-                )
-            }
-        }.getOrElse { err ->
-            BashExecutionResult(stderr = "ssh: connect to host $host port $port: ${err.message ?: "Connection failed"}", exitCode = 255)
-        }
-    }
+    // ===== Editor / Storage / Package / Native Binary Integration =====
 
-    // ===== Editor / Storage / Package / Runtime Integration =====
+    private fun handleNativeGit(
+        args: List<String>,
+        stdin: String,
+        session: BashShellState,
+        mergedEnv: Map<String, String>,
+        ctx: ExecutionContext
+    ): BashExecutionResult {
+        val gitBin = findExecutableOnPath("git", mergedEnv, session)
+            ?: return BashExecutionResult(
+                stderr = "git: command not found (native Bionic 'git' is not installed in \$PREFIX/bin; run 'pkg install git' or use JCode Source Control UI).",
+                exitCode = 127
+            )
+        val res = runSystemProcess(gitBin.absolutePath, args, stdin, session, mergedEnv, ctx)
+        val sub = args.firstOrNull { !it.startsWith("-") }?.lowercase().orEmpty()
+        val mutating = sub in setOf(
+            "init", "add", "commit", "checkout", "switch", "branch", "merge",
+            "rebase", "pull", "fetch", "clone", "reset", "stash", "cherry-pick", "rm", "mv", "tag"
+        )
+        return res.copy(
+            gitModified = res.exitCode == 0 && mutating,
+            filesModified = res.exitCode == 0 && mutating
+        )
+    }
 
     private fun handleEditorOpen(cmd: String, args: List<String>, session: BashShellState, ctx: ExecutionContext): BashExecutionResult {
         val target = args.firstOrNull { !it.startsWith("-") }
@@ -1872,23 +1847,25 @@ internal class TermuxUnixTools(
         if (args.contains("--status") && sharedStorage != null) {
             return BashExecutionResult(stdout = sharedStorage.formatStorageSummary())
         }
-        val storageDir = File(session.homeDir, "storage").apply { mkdirs() }
-        listOf("shared", "downloads", "documents", "pictures", "movies", "music").forEach { sub ->
-            File(storageDir, sub).mkdirs()
-        }
+        val linkedCount = sharedStorage?.createHomeStorageSymlinks() ?: 0
+        val status = sharedStorage?.getStoragePermissionStatus()
         val summary = sharedStorage?.formatStorageSummary()
-            ?: "~/storage/{shared,downloads,documents,pictures,movies,music} mapped to /storage/emulated/0"
+            ?: "Android shared storage symlinks prepared in ${session.homeDir.absolutePath}/storage ($linkedCount/6)."
+        val forceSaf = args.contains("--saf")
+        val needsSetup = forceSaf || (status != null && !status.hasDirectPosixAccess && !status.hasAllFilesAccess)
+        val header = if (needsSetup) {
+            "Prepared ~/storage symlinks ($linkedCount/6). Direct All Files Access is not yet granted — opening SAF / storage setup..."
+        } else {
+            "Android shared storage ready ($linkedCount/6 ~/storage symlinks active)."
+        }
         return BashExecutionResult(
-            stdout = "Opening Android Storage Access Framework (SAF) folder picker to link shared storage...\n$summary",
-            requestSafStorageSetup = true,
-            filesModified = true
+            stdout = "$header\n$summary",
+            requestSafStorageSetup = needsSetup,
+            filesModified = linkedCount > 0
         )
     }
 
-    private suspend fun handleApt(cmd: String, args: List<String>, ctx: ExecutionContext): BashExecutionResult {
-        if (ctx.scopeMode == TerminalScopeMode.PROJECT && ctx.activeLevel >= 5) {
-            return CommandToolHandlers.handleLevel5Linux(linuxRuntimeManager, cmd, args).toBashResult()
-        }
+    private suspend fun handleApt(args: List<String>): BashExecutionResult {
         val sub = args.firstOrNull()?.lowercase() ?: return CommandToolHandlers.handlePkgCommand(pkgManager, emptyList()).toBashResult()
         val mappedArgs = when (sub) {
             "remove", "purge", "autoremove" -> listOf("uninstall") + args.drop(1)
@@ -1898,13 +1875,20 @@ internal class TermuxUnixTools(
         return CommandToolHandlers.handlePkgCommand(pkgManager, mappedArgs).toBashResult()
     }
 
-    private suspend fun handleDpkg(args: List<String>, ctx: ExecutionContext): BashExecutionResult {
-        if (ctx.scopeMode == TerminalScopeMode.PROJECT && ctx.activeLevel >= 5) {
-            return CommandToolHandlers.handleLevel5Linux(linuxRuntimeManager, "dpkg", args).toBashResult()
-        }
+    private suspend fun handleDpkg(args: List<String>, session: BashShellState, ctx: ExecutionContext): BashExecutionResult {
         val pm = pkgManager ?: return BashExecutionResult(stderr = "dpkg: package manager unavailable", exitCode = 1)
         val flag = args.firstOrNull() ?: "-l"
         return when (flag) {
+            "-i", "--install" -> {
+                val rawDeb = args.getOrNull(1)
+                    ?: return BashExecutionResult(stderr = "dpkg: --install needs a .deb file path", exitCode = 2)
+                val resolved = resolvePermittedPath(session, rawDeb, ctx)
+                    ?: return BashExecutionResult(stderr = "dpkg: cannot access '$rawDeb': Permission denied", exitCode = 1)
+                val debFile = File(resolved)
+                val res = pm.installLocalDeb(debFile)
+                if (res.success) BashExecutionResult(stdout = res.output, filesModified = true)
+                else BashExecutionResult(stdout = res.output, stderr = res.error, exitCode = 1)
+            }
             "-l", "--list" -> {
                 val installed = pm.listInstalled()
                 if (installed.isEmpty()) {
@@ -1933,29 +1917,22 @@ internal class TermuxUnixTools(
                 val target = args.getOrNull(1) ?: return BashExecutionResult(stderr = "dpkg: --status needs a package name", exitCode = 2)
                 CommandToolHandlers.handlePkgCommand(pm, listOf("show", target)).toBashResult()
             }
-            else -> BashExecutionResult(stderr = "Usage: dpkg [-l | -L <pkg> | -s <pkg>]", exitCode = 2)
+            "-r", "--remove" -> {
+                val target = args.getOrNull(1) ?: return BashExecutionResult(stderr = "dpkg: --remove needs a package name", exitCode = 2)
+                val res = pm.uninstall(listOf(target))
+                if (res.success) BashExecutionResult(stdout = res.output, filesModified = true)
+                else BashExecutionResult(stderr = res.error, exitCode = 1)
+            }
+            else -> BashExecutionResult(stderr = "Usage: dpkg [-i <file.deb> | -l | -L <pkg> | -s <pkg> | -r <pkg>]", exitCode = 2)
         }
     }
 
-    // ===== Language / Build Tool Handlers =====
-
-    private fun handleMake(session: BashShellState, ctx: ExecutionContext): BashExecutionResult {
-        val cwd = resolveDirFile(session.cwdPath, ctx.projectRoot)
-        val makefile = File(cwd, "Makefile")
-        if (!makefile.exists()) {
-            return BashExecutionResult(stderr = "make: *** No targets specified and no Makefile found in ${cwd.name}.", exitCode = 2)
-        }
-        val targets = makefile.readLines()
-            .filter { it.contains(":") && !it.startsWith("\t") && !it.startsWith("#") }
-            .map { it.substringBefore(":").trim() }
-        return BashExecutionResult(stdout = "Makefile targets detected: ${targets.joinToString(", ").ifBlank { "(none)" }}")
-    }
-
-    // ===== Honest Execution: Real $PATH Binaries & Scripts via ProcessBuilder =====
+    // ===== Honest Execution: Real $PATH & nativeLibraryDir Binaries via ProcessBuilder =====
 
     private fun resolveSearchPathDirs(mergedEnv: Map<String, String>): List<String> {
         val raw = mutableListOf<String>()
         mergedEnv["PATH"].orEmpty().split(':').filterTo(raw) { it.isNotBlank() }
+        nativeLibraryDir?.takeIf { it.isDirectory }?.let { raw += it.absolutePath }
         val javaHome = mergedEnv["JAVA_HOME"].orEmpty()
             .ifBlank { System.getenv("JAVA_HOME").orEmpty() }
             .ifBlank { if (!isAndroidDeviceRuntime()) System.getProperty("java.home").orEmpty() else "" }
@@ -1995,6 +1972,11 @@ internal class TermuxUnixTools(
             val candidate = File(dir, cmd)
             if (candidate.isFile && candidate.canExecute() && !isInternalCommentStub(candidate)) {
                 return candidate
+            }
+            // Android jniLibs SELinux W^X naming convention (libjcode_bin_<tool>.so)
+            if (nativeLibraryDir != null && dir == nativeLibraryDir.absolutePath) {
+                val mappedSo = File(dir, "libjcode_bin_${cmd.replace('-', '_')}.so")
+                if (mappedSo.isFile && mappedSo.canExecute()) return mappedSo
             }
         }
         if (cmd == "java" && !isAndroidDeviceRuntime()) {
@@ -2087,7 +2069,11 @@ internal class TermuxUnixTools(
                 session.activeProcesses.remove(proc)
             }
         }.getOrElse { err ->
-            BashExecutionResult(stderr = "${File(executablePath).name}: ${err.message ?: "exec failed"}", exitCode = 126)
+            val rawMsg = err.message ?: "exec failed"
+            val wXorXHint = if (rawMsg.contains("Permission denied", ignoreCase = true) || rawMsg.contains("error=13")) {
+                " (Android W^X policy blocks execve() on writable app_data_file for targetSdk>=29; package native executables in APK jniLibs)"
+            } else ""
+            BashExecutionResult(stderr = "${File(executablePath).name}: $rawMsg$wXorXHint", exitCode = 126)
         }
     }
 
@@ -2096,55 +2082,24 @@ internal class TermuxUnixTools(
             "/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin"
         )
 
+        private val VIRTUAL_DEVICE_PATHS = setOf(
+            "/dev/null", "/dev/zero", "/dev/tty", "/dev/stdin", "/dev/stdout", "/dev/stderr"
+        )
+
         private val JCODE_BUILTIN_TOOL_NAMES = setOf(
-            "bash", "sh", "pkg", "apt", "apt-get", "dpkg", "termux-setup-storage",
+            "pkg", "apt", "apt-get", "dpkg", "jcode-setup-storage", "termux-setup-storage",
             "which", "whereis", "env", "printenv", "uname", "date", "chmod",
             "ls", "cat", "cp", "mv", "mkdir", "rmdir", "touch", "rm", "head", "tail",
             "wc", "basename", "dirname", "realpath", "readlink", "stat", "sort", "uniq",
             "tr", "cut", "tee", "du", "df", "whoami", "id", "find", "awk", "gawk",
             "tar", "gzip", "gunzip", "zip", "unzip", "grep", "egrep", "sed", "less",
-            "more", "curl", "wget", "git", "ssh", "ssh-keygen", "nano", "vim", "vi",
-            "jcode", "level", "help", "make"
+            "more", "curl", "wget", "ssh-keygen", "nano", "vim", "vi",
+            "jcode", "level", "help"
         )
     }
 
-    // ===== Helpers & Level Gates =====
-
-    private inline fun requireLevelOrPrefix(
-        activeLevel: Int,
-        requiredLevel: Int,
-        cmd: String,
-        block: () -> BashExecutionResult
-    ): BashExecutionResult {
-        if (activeLevel < requiredLevel && pkgManager?.isCommandAvailableInPrefix(cmd) != true) {
-            val req = TerminalLevel.fromNumber(requiredLevel)
-            val cur = TerminalLevel.fromNumber(activeLevel)
-            return BashExecutionResult(
-                stderr = "'$cmd' requires Level $requiredLevel (${req.displayName}) or 'pkg install' into \$PREFIX. Current: Level $activeLevel (${cur.displayName}).",
-                exitCode = 126
-            )
-        }
-        return block()
-    }
-
-    private inline fun requireLevel(
-        activeLevel: Int,
-        requiredLevel: Int,
-        cmd: String,
-        block: () -> BashExecutionResult
-    ): BashExecutionResult {
-        if (activeLevel < requiredLevel) {
-            val req = TerminalLevel.fromNumber(requiredLevel)
-            val cur = TerminalLevel.fromNumber(activeLevel)
-            return BashExecutionResult(
-                stderr = "'$cmd' requires Level $requiredLevel (${req.displayName}). Current: Level $activeLevel (${cur.displayName}). Open Terminal Levels to install or activate.",
-                exitCode = 126
-            )
-        }
-        return block()
-    }
-
     private fun readBytesVirtual(path: String): Result<ByteArray> {
+        if (isVirtualDevicePath(path)) return Result.success(ByteArray(0))
         if (isSharedPath(path) && sharedStorage != null) {
             return sharedStorage.readBytes(path)
         }
@@ -2330,30 +2285,27 @@ internal class TermuxUnixTools(
     private fun buildLevelStatus(activeLevel: Int, scopeMode: TerminalScopeMode): String {
         val lvl = TerminalLevel.fromNumber(activeLevel)
         return buildString {
-            appendLine("Active Terminal: Level ${lvl.levelNumber} — ${lvl.displayName} (${lvl.tierEn} / ${lvl.tierId})")
-            appendLine("Scope: ${if (scopeMode == TerminalScopeMode.TERMUX_SYSTEM) "Termux System (\$HOME / \$PREFIX)" else "Project Workspace"}")
-            appendLine("Estimated footprint: ${lvl.sizeEstimateEn}")
-            append("Type 'help', 'pkg', or 'jcode lsp status' to inspect installed packages and LSP sessions.")
+            appendLine("Active Environment: JCode Android/Bionic (com.jcode.editor) · Profile ${lvl.levelNumber} (${lvl.displayName})")
+            appendLine("Scope: ${if (scopeMode == TerminalScopeMode.TERMUX_SYSTEM) "System (\$HOME / \$PREFIX)" else "Project Workspace"}")
+            append("Type 'help', 'pkg list-installed', or 'jcode lsp status'. Missing native tools return exit code 127.")
         }
     }
 
     private fun buildHelpText(activeLevel: Int, scopeMode: TerminalScopeMode): String = buildString {
         val header = if (scopeMode == TerminalScopeMode.TERMUX_SYSTEM) {
-            "JCode Termux Bash Environment (\$HOME / \$PREFIX) — Level $activeLevel (${TerminalLevel.fromNumber(activeLevel).displayName})"
+            "JCode Bionic Shell (\$HOME / \$PREFIX · com.jcode.editor)"
         } else {
-            "JCode Project Terminal — Level $activeLevel (${TerminalLevel.fromNumber(activeLevel).displayName})"
+            "JCode Project Shell (com.jcode.editor)"
         }
         appendLine(header)
-        appendLine("Bash Shell Builtins:")
+        appendLine("Bash Builtins:")
         appendLine("  cd, pwd, echo, printf, export, unset, source, alias, unalias, history, jobs, fg, kill, wait, test/[ ], true, false, exit, clear")
-        appendLine("  Supports: pipes |, redirections > >> < 2>, chaining && || ; &, \$(...), \$((...)), quoting, wildcards, functions")
-        appendLine("POSIX & Termux Commands:")
+        appendLine("  Supports: pipes |, redirections > >> < 2> /dev/null, chaining && || ; &, \$(...), \$((...)), quoting, wildcards, functions, case/for/while/if")
+        appendLine("POSIX Utilities & Package Tools:")
         appendLine("  ls, mkdir, rmdir, touch, cat, less, head, tail, wc, cp, mv, rm, find, grep, sed, awk, sort, uniq, tr, cut, tee, chmod")
-        appendLine("  date, uname, env, printenv, which, whereis, tar, gzip, gunzip, zip, unzip, curl, wget, git, ssh, ssh-keygen, nano, vim")
-        appendLine("  pkg update|upgrade|install|uninstall|search|list-installed|show | apt | dpkg | termux-setup-storage | jcode lsp")
-        if (activeLevel >= 2) {
-            appendLine("Level 2+ Runtimes: python, node, npm (plus pip/php/ruby/java/kotlin at L3, clang/rustc/go at L4, proot at L5)")
-        }
+        appendLine("  date, uname, env, printenv, which, whereis, tar, gzip, gunzip, zip, unzip, curl, wget, ssh-keygen, nano, vim")
+        appendLine("  pkg update|upgrade|install|uninstall|search|list-installed|show | apt | dpkg [-i <file.deb>|-l|-L|-s|-r] | jcode-setup-storage | jcode lsp")
+        append("Native Tools (git, java, python, node, clang, etc.): execute from \$PREFIX/bin or return exit code 127 if not installed.")
     }.trim()
 }
 

@@ -1,0 +1,82 @@
+name: JCode ARM64 Bionic Bootstrap & APT Repo
+
+on:
+  workflow_dispatch:
+    inputs:
+      ndk_version:
+        description: 'Android NDK version'
+        required: false
+        default: '27.2.12479018'
+      package_prefix:
+        description: 'Target Bionic PREFIX (never /data/data/com.termux)'
+        required: false
+        default: '/data/data/com.jcode.editor/files/usr'
+
+jobs:
+  build-bionic-bootstrap:
+    runs-on: ubuntu-latest
+    env:
+      JCODE_PREFIX: ${{ inputs.package_prefix }}
+      TARGET_ARCH: aarch64
+      API_LEVEL: 31
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake bison flex gettext gperf libtool pkg-config texinfo dpkg-dev xz-utils curl
+
+      - name: Install Android NDK toolchain
+        run: |
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER=$(find "$SDK_DIR/cmdline-tools" -name "sdkmanager" | sort -V | tail -n 1)
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "ndk;${{ inputs.ndk_version }}"
+          NDK_ROOT="$SDK_DIR/ndk/${{ inputs.ndk_version }}"
+          echo "NDK_ROOT=$NDK_ROOT" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN=$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64" >> "$GITHUB_ENV"
+
+      - name: Cross-compile ARM64 Bionic bash (PREFIX=/data/data/com.jcode.editor/files/usr)
+        run: |
+          mkdir -p staging${JCODE_PREFIX}/bin staging${JCODE_PREFIX}/etc staging/DEBIAN repo/dists/stable/main/binary-aarch64
+          BASH_VER="5.2.37"
+          curl -fsSL "https://ftp.gnu.org/gnu/bash/bash-${BASH_VER}.tar.gz" -o bash.tar.gz
+          tar -xzf bash.tar.gz
+          cd "bash-${BASH_VER}"
+          export CC="$TOOLCHAIN/bin/aarch64-linux-android${API_LEVEL}-clang"
+          export AR="$TOOLCHAIN/bin/llvm-ar"
+          export RANLIB="$TOOLCHAIN/bin/llvm-ranlib"
+          export STRIP="$TOOLCHAIN/bin/llvm-strip"
+          export CFLAGS="-O2 -fPIE -DDEFAULT_PATH_VALUE='\"${JCODE_PREFIX}/bin:/system/bin\"'"
+          export LDFLAGS="-pie"
+          ./configure --host=aarch64-linux-android --prefix="${JCODE_PREFIX}" --without-bash-malloc --disable-nls bash_cv_getcwd_malloc=yes
+          make -j"$(nproc)"
+          "$STRIP" bash
+          cp bash "../staging${JCODE_PREFIX}/bin/bash"
+          cd ..
+
+      - name: Build bash .deb package & APT Packages index
+        run: |
+          cat > staging/DEBIAN/control <<EOF
+          Package: bash
+          Version: 5.2.37
+          Architecture: aarch64
+          Maintainer: JCode Bionic Maintainers
+          Section: shells
+          Description: GNU Bourne Again SHell compiled for JCode Android/Bionic (com.jcode.editor)
+          EOF
+          dpkg-deb --build staging repo/pool/bash_5.2.37_aarch64.deb || {
+            mkdir -p repo/pool
+            dpkg-deb --build staging repo/pool/bash_5.2.37_aarch64.deb
+          }
+          (cd repo && dpkg-scanpackages --multiversion pool > dists/stable/main/binary-aarch64/Packages)
+          gzip -kf repo/dists/stable/main/binary-aarch64/Packages
+
+      - name: Upload JCode Bionic APT Repository artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jcode-bionic-apt-repo-aarch64
+          path: repo/

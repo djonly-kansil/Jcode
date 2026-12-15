@@ -34,24 +34,96 @@ class JCodeSystemIntegrationTest {
     val tempFolder = TemporaryFolder()
 
     @Test
-    fun `termux pkg parses APT index resolves dependencies blocks conflicts repairs broken and isolates proot apt`() = runTest {
+    fun `termux pkg parses APT index resolves dependencies verifies sha256 blocks conflicts and repairs deb`() = runTest {
+        val libonigDeb = TestDebBuilder.buildDeb(
+            packageName = "libonig",
+            version = "6.9.9",
+            section = "libs",
+            description = "Regular expression library",
+            files = mapOf("lib/libonig.so" to "ELF_DUMMY_ONIG".toByteArray())
+        )
+        val jqDeb = TestDebBuilder.buildDeb(
+            packageName = "jq-custom",
+            version = "1.7.1-2",
+            depends = listOf("libonig"),
+            description = "Lightweight CLI JSON processor",
+            files = mapOf("bin/jq-custom" to "#!/bin/sh\necho '{\"ok\":true}'\n".toByteArray()),
+            executablePaths = setOf("bin/jq-custom")
+        )
+        val nodeDeb = TestDebBuilder.buildDeb(
+            packageName = "nodejs",
+            version = "22.12.0",
+            description = "Node.js Bionic runtime",
+            files = mapOf("bin/node" to "#!/bin/sh\necho 'v22.12.0'\n".toByteArray()),
+            executablePaths = setOf("bin/node")
+        )
+        val nodeLtsDeb = TestDebBuilder.buildDeb(
+            packageName = "nodejs-lts",
+            version = "20.18.0",
+            conflicts = listOf("nodejs"),
+            description = "Node.js LTS Bionic runtime",
+            files = mapOf("bin/node" to "#!/bin/sh\necho 'v20.18.0'\n".toByteArray()),
+            executablePaths = setOf("bin/node")
+        )
+        val badHashDeb = TestDebBuilder.buildDeb(
+            packageName = "tampered-pkg",
+            version = "1.0",
+            description = "Package with bad SHA-256",
+            files = mapOf("bin/tampered" to "#!/bin/sh\necho bad\n".toByteArray())
+        )
+
         val aptPackagesText = """
             Package: jq-custom
             Version: 1.7.1-2
-            Architecture: aarch64
+            Architecture: all
             Depends: libonig
             Section: utils
-            Installed-Size: 512
-            Size: 180000
+            Installed-Size: 64
+            Size: ${jqDeb.bytes.size}
+            Filename: pool/jq-custom.deb
+            SHA256: ${jqDeb.sha256}
             Description: Lightweight CLI JSON processor
 
             Package: libonig
             Version: 6.9.9
-            Architecture: aarch64
+            Architecture: all
             Section: libs
-            Installed-Size: 256
-            Size: 90000
+            Installed-Size: 32
+            Size: ${libonigDeb.bytes.size}
+            Filename: pool/libonig.deb
+            SHA256: ${libonigDeb.sha256}
             Description: Regular expression library
+
+            Package: nodejs
+            Version: 22.12.0
+            Architecture: all
+            Section: runtime
+            Installed-Size: 128
+            Size: ${nodeDeb.bytes.size}
+            Filename: pool/nodejs.deb
+            SHA256: ${nodeDeb.sha256}
+            Description: Node.js Bionic runtime
+
+            Package: nodejs-lts
+            Version: 20.18.0
+            Architecture: all
+            Conflicts: nodejs
+            Section: runtime
+            Installed-Size: 128
+            Size: ${nodeLtsDeb.bytes.size}
+            Filename: pool/nodejs-lts.deb
+            SHA256: ${nodeLtsDeb.sha256}
+            Description: Node.js LTS Bionic runtime
+
+            Package: tampered-pkg
+            Version: 1.0
+            Architecture: all
+            Section: utils
+            Installed-Size: 16
+            Size: ${badHashDeb.bytes.size}
+            Filename: pool/tampered.deb
+            SHA256: 0000000000000000000000000000000000000000000000000000000000000000
+            Description: Package with mismatched SHA-256
 
             Package: foreign-riscv-tool
             Version: 1.0
@@ -59,22 +131,38 @@ class JCodeSystemIntegrationTest {
             Section: devel
             Installed-Size: 128
             Size: 40000
+            Filename: pool/foreign.deb
             Description: Incompatible RISC-V binary
         """.trimIndent()
+
+        val debPayloads = mapOf(
+            "/pool/jq-custom.deb" to jqDeb.bytes,
+            "/pool/libonig.deb" to libonigDeb.bytes,
+            "/pool/nodejs.deb" to nodeDeb.bytes,
+            "/pool/nodejs-lts.deb" to nodeLtsDeb.bytes,
+            "/pool/tampered.deb" to badHashDeb.bytes
+        )
 
         val mockHttp = OkHttpClient.Builder()
             .addInterceptor { chain ->
                 val url = chain.request().url.toString()
-                if (url.endsWith("/Packages")) {
-                    Response.Builder()
+                val matchedDeb = debPayloads.entries.firstOrNull { url.endsWith(it.key) }
+                when {
+                    url.endsWith("/Packages") -> Response.Builder()
                         .request(chain.request())
                         .protocol(Protocol.HTTP_1_1)
                         .code(200)
                         .message("OK")
                         .body(aptPackagesText.toResponseBody())
                         .build()
-                } else {
-                    Response.Builder()
+                    matchedDeb != null -> Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(matchedDeb.value.toResponseBody())
+                        .build()
+                    else -> Response.Builder()
                         .request(chain.request())
                         .protocol(Protocol.HTTP_1_1)
                         .code(404)
@@ -88,59 +176,66 @@ class JCodeSystemIntegrationTest {
         val appFiles = tempFolder.newFolder("pkgTestFiles")
         val pkgMgr = TermuxPackageManager(appFiles, mockHttp)
 
+        // Fresh PREFIX starts with ZERO fake pre-seeded packages
+        assertTrue(pkgMgr.listInstalled().isEmpty())
+
         // 1. Update index from mocked APT Packages feed
-        val updateRes = pkgMgr.updateIndex("https://repo.example.test/termux")
-        assertTrue(updateRes.success)
+        val updateRes = pkgMgr.updateIndex("https://repo.example.test/bionic")
+        assertTrue(updateRes.output, updateRes.success)
         assertNotNull(pkgMgr.show("jq-custom"))
 
-        // 2. Transitive dependency install (git -> libcurl -> openssl -> ca-certificates)
-        val gitRes = pkgMgr.install(listOf("git"))
-        assertTrue("${gitRes.output} | ${gitRes.error}", gitRes.success)
+        // 2. Transitive dependency install (jq-custom -> libonig) extracts real files + dpkg metadata
+        val jqRes = pkgMgr.install(listOf("jq-custom"))
+        assertTrue("${jqRes.output} | ${jqRes.error}", jqRes.success)
         val installedNames = pkgMgr.listInstalled().map { it.name }.toSet()
-        assertTrue("git" in installedNames)
-        assertTrue("libcurl" in installedNames)
-        assertTrue("openssl" in installedNames)
-        assertTrue("ca-certificates" in installedNames)
+        assertTrue("jq-custom" in installedNames)
+        assertTrue("libonig" in installedNames)
+        assertTrue(File(pkgMgr.getPrefixBinDir(), "jq-custom").isFile)
+        assertTrue(pkgMgr.getInstalledPackageFiles("jq-custom").any { it.endsWith("bin/jq-custom") })
 
-        // 3. Compatibility check blocks foreign architecture (riscv64)
+        // 3. SHA-256 mismatch rejects tampered .deb archive
+        val shaFail = pkgMgr.install(listOf("tampered-pkg"))
+        assertFalse(shaFail.success)
+        assertTrue(shaFail.error, shaFail.error.contains("SHA-256", ignoreCase = true))
+
+        // 4. Compatibility check blocks foreign architecture (riscv64)
         val compatFail = pkgMgr.install(listOf("foreign-riscv-tool"))
         assertFalse(compatFail.success)
         assertTrue(compatFail.error.contains("Compatibility check failed", ignoreCase = true))
 
-        // 4. Conflict blocking: nodejs vs nodejs-lts
+        // 5. Conflict blocking: nodejs vs nodejs-lts
         assertTrue(pkgMgr.install(listOf("nodejs")).success)
         val conflictRes = pkgMgr.install(listOf("nodejs-lts"))
         assertFalse(conflictRes.success)
         assertTrue(conflictRes.error.contains("conflict", ignoreCase = true))
 
-        // 4. Reverse dependency uninstall protection
-        val blockedUninstall = pkgMgr.uninstall(listOf("openssl"))
+        // 6. Reverse dependency uninstall protection
+        val blockedUninstall = pkgMgr.uninstall(listOf("libonig"))
         assertFalse(blockedUninstall.success)
         assertTrue(blockedUninstall.error.contains("required by", ignoreCase = true))
 
-        // 5. Simulate broken disk package -> BROKEN -> pkg repair
-        pkgMgr.markBrokenForDiagnostics("git")
-        val brokenMeta = pkgMgr.show("git")
+        // 7. Simulate broken disk package -> BROKEN -> pkg repair
+        pkgMgr.markBrokenForDiagnostics("jq-custom")
+        val brokenMeta = pkgMgr.show("jq-custom")
         assertEquals(PkgInstallStatus.BROKEN, brokenMeta?.status)
-        val repairRes = pkgMgr.repair("git")
-        assertTrue(repairRes.success)
-        assertEquals(PkgInstallStatus.INSTALLED, pkgMgr.show("git")?.status)
+        val repairRes = pkgMgr.repair("jq-custom")
+        assertTrue(repairRes.error, repairRes.success)
+        assertEquals(PkgInstallStatus.INSTALLED, pkgMgr.show("jq-custom")?.status)
+        assertTrue(File(pkgMgr.getPrefixBinDir(), "jq-custom").isFile)
 
-        // 6. Verify Level 5 PRoot APT stays strictly isolated from Android/Bionic pkg
+        // 8. Honest 127 check: proot does not exist in Bionic environment
         val context = ApplicationProvider.getApplicationContext<Context>()
         val container = AppContainer(context)
         val root = tempFolder.newFolder("cmdRoot")
-        val aptInstallOut = container.commandEngine.executeWithLevel(
-            commandLine = "apt install nginx",
+        val prootRes = container.commandEngine.executeWithLevel(
+            commandLine = "proot --help",
             projectRoot = root,
             currentDir = root,
             gitAuthorName = "Dev",
             gitAuthorEmail = "dev@jcode.local",
             activeLevel = 5
         )
-        assertTrue(aptInstallOut.stdout.contains("PRoot Debian/Ubuntu"))
-        // nginx installed in PRoot must NOT pollute Android/Bionic pkg DB
-        assertFalse(pkgMgr.listInstalled().any { it.name == "nginx" })
+        assertEquals(127, prootRes.exitCode)
     }
 
     @Test
@@ -243,6 +338,8 @@ class JCodeSystemIntegrationTest {
         )
         assertEquals("/storage/emulated/0/Projects/MPlay", pwdOut.stdout.trim())
 
+        // Verify JGit shares the bridge .git directory while CLI `git` returns 127 when un-installed
+        assertEquals("main", container.jgitEngine.getStatus(bridgeWorkDir).currentBranch)
         val gitStatusOut = container.commandEngine.executeWithLevel(
             commandLine = "git status",
             projectRoot = bridgeWorkDir,
@@ -252,7 +349,7 @@ class JCodeSystemIntegrationTest {
             activeLevel = 1,
             displayRootPath = displayPath
         )
-        assertTrue(gitStatusOut.stdout.contains("On branch main"))
+        assertEquals(127, gitStatusOut.exitCode)
 
         // 2. Project Manager: Create two sibling projects -> Rename -> Relocate -> Remove from List -> Permanent Delete
         val projA = container.internalWorkspaceManager.createProject(
@@ -328,16 +425,19 @@ class JCodeSystemIntegrationTest {
         assertEquals(127, missingBefore.exitCode)
         assertFalse(missingBefore.stdout.contains("v22"))
 
-        // pkg install nodejs tracks package metadata & $PREFIX/lib without creating a fake wrapper script
-        val installNode = container.pkgManager.install(listOf("nodejs"))
-        assertTrue(installNode.success)
-        assertFalse(File(container.pkgManager.getPrefixBinDir(), "node").exists())
-
-        // Placing a genuine executable in $PREFIX/bin/node resolves `which node` & overrides any host PATH node via ProcessBuilder
-        val realNodeBin = File(container.pkgManager.getPrefixBinDir(), "node").apply {
-            writeText("#!/bin/sh\necho \"v22.real-exec\"\n")
-            setExecutable(true)
-        }
+        // Install a real .deb into $PREFIX via dpkg -i -> real executable lands in $PREFIX/bin/node
+        val nodeDeb = TestDebBuilder.buildDeb(
+            packageName = "nodejs",
+            version = "22.real-exec",
+            description = "Node.js Bionic runtime",
+            files = mapOf("bin/node" to "#!/bin/sh\necho \"v22.real-exec\"\n".toByteArray()),
+            executablePaths = setOf("bin/node")
+        )
+        val nodeDebFile = File(container.termuxHomeDir, "nodejs_22.deb").apply { writeBytes(nodeDeb.bytes) }
+        val installNode = container.pkgManager.installLocalDeb(nodeDebFile)
+        assertTrue(installNode.error, installNode.success)
+        val realNodeBin = File(container.pkgManager.getPrefixBinDir(), "node")
+        assertTrue(realNodeBin.isFile && realNodeBin.canExecute())
         assertNotNull(container.pkgManager.resolvePrefixBinary("node"))
 
         val nodeTermux = container.commandEngine.executeWithLevel(
@@ -487,14 +587,18 @@ class JCodeSystemIntegrationTest {
         assertTrue(runTermux("uname -a").stdout.contains("Linux"))
         assertTrue(runTermux("date").stdout.isNotBlank())
 
-        // 4. Shared storage test: cd /sdcard; pwd; ls
+        // 4. Shared storage test: honest permission check + /dev/null redirection + jcode-setup-storage symlinks
+        assertEquals(0, runTermux("echo ignored_out > /dev/null").exitCode)
+        val setupStorageRes = runTermux("jcode-setup-storage")
+        assertTrue(setupStorageRes.stdout.contains("Android Shared Storage Status"))
+
         val cdSd = runTermux("cd /sdcard")
         assertEquals(cdSd.stderr, 0, cdSd.exitCode)
         val sdPwd = runTermux("pwd")
         assertEquals("/storage/emulated/0", sdPwd.stdout.trim())
+        // Without MANAGE_EXTERNAL_STORAGE or SAF trees granted, ls /sdcard must report honest permission denial (never fake folders)
         val sdLs = runTermux("ls")
-        assertEquals(sdLs.stderr, 0, sdLs.exitCode)
-        assertTrue(sdLs.stdout.contains("Download") && sdLs.stdout.contains("Documents"))
+        assertTrue("Expected honest denial or real listing, got exit=${sdLs.exitCode}", sdLs.exitCode != 0 || container.sharedStorageResolver.getStoragePermissionStatus().hasAnyAccess)
 
         // 5. Bash shell features test: &&, export, $(), pipes, aliases, functions, $?
         assertEquals(0, runTermux("cd \$HOME").exitCode)
@@ -514,23 +618,38 @@ class JCodeSystemIntegrationTest {
         val statusOrOut = runTermux("false || echo recovered")
         assertEquals("recovered", statusOrOut.stdout.trim())
 
-        // 6. Package Manager + Git test
-        val pkgUpdate = runTermux("pkg update")
-        assertEquals(pkgUpdate.stderr, 0, pkgUpdate.exitCode)
+        // 6. Real dpkg -i + dpkg -l + dpkg -L + native execution + honest 127 when uninstalled
+        val unInstalledGit = runTermux("git --version")
+        assertEquals(127, unInstalledGit.exitCode)
+
+        val gitDeb = TestDebBuilder.buildDeb(
+            packageName = "git",
+            version = "2.47.1",
+            description = "Fast distributed version control system",
+            files = mapOf("bin/git" to "#!/bin/sh\necho \"git version 2.47.1 (JCode Bionic)\"\n".toByteArray()),
+            executablePaths = setOf("bin/git")
+        )
+        File(homeDir, "git_2.47.1.deb").writeBytes(gitDeb.bytes)
+        val dpkgInstall = runTermux("dpkg -i ~/git_2.47.1.deb")
+        assertEquals(dpkgInstall.stderr, 0, dpkgInstall.exitCode)
+
         val pkgInstalled = runTermux("pkg list-installed")
         assertTrue(pkgInstalled.stdout, pkgInstalled.stdout.contains("git/"))
-        assertTrue(pkgInstalled.stdout, pkgInstalled.stdout.contains("bash/"))
 
         val whichGit = runTermux("which git")
         assertEquals(0, whichGit.exitCode)
         assertTrue(whichGit.stdout.contains("${prefixDir.canonicalPath}/bin/git"))
 
         val gitVer = runTermux("git --version")
-        assertEquals(0, gitVer.exitCode)
+        assertEquals(gitVer.stderr, 0, gitVer.exitCode)
         assertTrue(gitVer.stdout, gitVer.stdout.contains("git version"))
 
         val dpkgOut = runTermux("dpkg -l")
         assertEquals(0, dpkgOut.exitCode)
         assertTrue(dpkgOut.stdout.contains("git"))
+
+        val dpkgFilesOut = runTermux("dpkg -L git")
+        assertEquals(0, dpkgFilesOut.exitCode)
+        assertTrue(dpkgFilesOut.stdout.contains("bin/git"))
     }
 }

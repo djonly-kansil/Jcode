@@ -48,7 +48,8 @@ class BashShellState(
     val scopeMode: TerminalScopeMode,
     gitAuthorName: String = "jcode",
     gitAuthorEmail: String = "developer@jcode.local",
-    private val pkgManager: TermuxPackageManager? = null
+    private val pkgManager: TermuxPackageManager? = null,
+    private val nativeLibraryDir: File? = null
 ) {
     private val prefixBinDir: File = File(prefixDir, "bin")
     private val tmpDir: File = File(prefixDir, "tmp")
@@ -92,19 +93,23 @@ class BashShellState(
         prefixBinDir.mkdirs()
         tmpDir.mkdirs()
 
-        val homePath = homeDir.absolutePath
-        val prefixPath = prefixDir.absolutePath
+        val homePath = TermuxEnvironmentInitializer.canonicalTermuxAppPath(homeDir.absolutePath)
+        val prefixPath = TermuxEnvironmentInitializer.canonicalTermuxAppPath(prefixDir.absolutePath)
         val localBinPath = File(homeDir, ".local/bin").absolutePath
         val prefixAppletsPath = File(prefixBinDir, "applets").absolutePath
+        val nativeLibPath = nativeLibraryDir?.takeIf { it.isDirectory }?.absolutePath
         val user = sanitizeUser(gitAuthorName)
 
         val basePathDirs = mutableListOf(
             prefixBinDir.absolutePath,
             prefixAppletsPath,
-            localBinPath,
-            "/system/bin",
-            "/system/xbin"
+            localBinPath
         )
+        if (!nativeLibPath.isNullOrBlank()) {
+            basePathDirs += nativeLibPath
+        }
+        basePathDirs += "/system/bin"
+        basePathDirs += "/system/xbin"
         if (isAndroidDeviceRuntime()) {
             System.getenv("PATH")
                 ?.split(':')
@@ -113,16 +118,25 @@ class BashShellState(
                 ?.let { basePathDirs.addAll(it) }
         }
 
+        val ldLibraryPaths = buildList {
+            add(File(prefixDir, "lib").absolutePath)
+            if (!nativeLibPath.isNullOrBlank()) add(nativeLibPath)
+        }.distinct().joinToString(":")
+
+        val bashExe = "${prefixBinDir.absolutePath}/bash"
         env["HOME"] = homePath
         env["PREFIX"] = prefixPath
         env["PATH"] = basePathDirs.distinct().joinToString(":")
         env["TMPDIR"] = tmpDir.absolutePath
-        env["SHELL"] = "${prefixBinDir.absolutePath}/bash"
+        env["SHELL"] = bashExe
+        env["BASH"] = bashExe
+        env["BASH_VERSION"] = "5.2.37(1)-release"
+        env["JCODE_PACKAGE_ID"] = TermuxEnvironmentInitializer.JCODE_APP_PACKAGE_ID
         env["TERM"] = "xterm-256color"
         env["LANG"] = "en_US.UTF-8"
         env["PWD"] = initialCwdPath
         env["OLDPWD"] = initialCwdPath
-        env["LD_LIBRARY_PATH"] = File(prefixDir, "lib").absolutePath
+        env["LD_LIBRARY_PATH"] = ldLibraryPaths
         env["USER"] = user
         env["LOGNAME"] = user
         env["HOSTTYPE"] = pkgManager?.deviceArch ?: "aarch64"
@@ -236,6 +250,16 @@ class BashShellState(
         }.getOrDefault(false)
     }
 
+    fun sendEof(): Boolean {
+        val writer = activeProcessStdin ?: return false
+        return runCatching {
+            writer.flush()
+            writer.close()
+            activeProcessStdin = null
+            true
+        }.getOrDefault(false)
+    }
+
     fun isProcessRunning(): Boolean =
         activeProcesses.isNotEmpty() || activeExecutionJob?.isActive == true
 
@@ -266,7 +290,8 @@ class BashShellState(
             prefixDir = prefixDir,
             initialCwdPath = cwdPath,
             scopeMode = scopeMode,
-            pkgManager = pkgManager
+            pkgManager = pkgManager,
+            nativeLibraryDir = nativeLibraryDir
         )
         child.oldPwdPath = oldPwdPath
         child.lastExitCode = lastExitCode
@@ -297,11 +322,14 @@ class BashShellState(
                 "ls", "cd", "pwd", "mkdir", "rmdir", "touch", "cat", "less", "head", "tail",
                 "cp", "mv", "rm", "find", "grep", "sed", "awk", "chmod", "date", "uname",
                 "env", "printenv", "which", "whereis", "tar", "gzip", "gunzip", "curl", "wget",
-                "git", "ssh", "ssh-keygen", "nano", "vim", "pkg", "apt", "dpkg", "echo",
+                "nano", "vim", "pkg", "apt", "apt-get", "dpkg", "echo",
                 "printf", "export", "unset", "source", "alias", "unalias", "history", "jobs",
-                "kill", "fg", "wait", "clear", "help", "termux-setup-storage", "jcode"
+                "kill", "fg", "wait", "clear", "help", "jcode-setup-storage", "termux-setup-storage", "jcode"
             )
-            val prefixBins = prefixBinDir.listFiles()?.map { it.name }.orEmpty()
+            val prefixBins = prefixBinDir.listFiles()
+                ?.filter { it.isFile && it.canExecute() }
+                ?.map { it.name }
+                .orEmpty()
             (builtinsAndTools + prefixBins + aliases.keys + functions.keys)
                 .distinct()
                 .filter { it.startsWith(token) }

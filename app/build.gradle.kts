@@ -80,7 +80,23 @@ android {
     includeInApk = false
     includeInBundle = true
   }
+  val androidSdkRoot = System.getenv("ANDROID_SDK_ROOT") ?: System.getenv("ANDROID_HOME")
+  val hasNdkAndCmake = androidSdkRoot?.let { root ->
+    val ndk = file("$root/ndk")
+    val cmake = file("$root/cmake")
+    ndk.isDirectory && !ndk.listFiles().isNullOrEmpty() && cmake.isDirectory && !cmake.listFiles().isNullOrEmpty()
+  } == true
+  if (hasNdkAndCmake) {
+    externalNativeBuild {
+      cmake {
+        path = file("src/main/cpp/CMakeLists.txt")
+      }
+    }
+  }
   packaging {
+    jniLibs {
+      useLegacyPackaging = true
+    }
     resources {
       excludes += setOf(
         "META-INF/DEPENDENCIES",
@@ -153,6 +169,7 @@ dependencies {
   // implementation(libs.logging.interceptor)
   // implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
+  implementation(libs.tukaani.xz)
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)

@@ -29,7 +29,7 @@ jobs:
           SDKMANAGER=$(find "$SDK_DIR/cmdline-tools" -name "sdkmanager" | sort -V | tail -n 1)
           test -n "$SDKMANAGER"
           yes | "$SDKMANAGER" --licenses >/dev/null || true
-          "$SDKMANAGER" "platform-tools" "platforms;android-36" "build-tools;35.0.0"
+          "$SDKMANAGER" "platform-tools" "platforms;android-36" "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
 
       - name: Setup Gradle Wrapper
         uses: gradle/actions/setup-gradle@v4

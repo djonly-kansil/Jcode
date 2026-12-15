@@ -82,7 +82,7 @@ fun LinuxModuleScreen(
     onSaveArchiveUrl: (Int, String) -> Unit,
     onSetConsent: (Boolean) -> Unit,
     onClearStorage: () -> Unit,
-    onPkgUpdate: () -> Unit,
+    onPkgUpdate: (String?) -> Unit,
     onPkgUpgrade: () -> Unit,
     onPkgInstall: (String) -> Unit,
     onPkgUninstall: (String) -> Unit,
@@ -229,8 +229,8 @@ fun LinuxModuleScreen(
                 PkgManagerTabContent(
                     snapshot = pkgSnapshot,
                     isIndonesian = isIndonesian,
-                    onPkgUpdate = {
-                        onPkgUpdate()
+                    onPkgUpdate = { repoUrl ->
+                        onPkgUpdate(repoUrl)
                         scope.launch { snackbarHostState.showSnackbar("pkg update...") }
                     },
                     onPkgUpgrade = {

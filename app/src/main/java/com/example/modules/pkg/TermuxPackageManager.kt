@@ -6,6 +6,7 @@ import com.example.core.model.PkgDatabaseSnapshot
 import com.example.core.model.PkgInstallStatus
 import com.example.core.model.PkgPackageMetadata
 import com.example.core.model.PkgRepositoryConfig
+import com.example.terminal.TermuxEnvironmentInitializer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -17,6 +18,7 @@ import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.security.MessageDigest
 import java.util.zip.GZIPInputStream
 
 @Serializable
@@ -43,7 +45,8 @@ data class PkgDependencyPlan(
 
 class TermuxPackageManager(
     private val appFilesDir: File,
-    private val httpClient: OkHttpClient = OkHttpClient()
+    private val httpClient: OkHttpClient = OkHttpClient(),
+    private val nativeLibraryDir: File? = null
 ) {
     private val pkgRootDir = File(appFilesDir, "jcode_pkg").apply { mkdirs() }
     private val prefixDir = File(appFilesDir, "usr").apply { mkdirs() }
@@ -51,7 +54,9 @@ class TermuxPackageManager(
     private val prefixLibDir = File(prefixDir, "lib").apply { mkdirs() }
     private val prefixEtcDir = File(prefixDir, "etc").apply { mkdirs() }
     private val dbFile = File(pkgRootDir, "pkg_database.json")
-    private val installedPrefixDir = File(prefixDir, "var/lib/dpkg").apply { mkdirs() }
+    private val dpkgDir = File(prefixDir, "var/lib/dpkg").apply { mkdirs() }
+    private val dpkgInfoDir = File(dpkgDir, "info").apply { mkdirs() }
+    private val dpkgStatusFile = File(dpkgDir, "status")
     private val cacheDir = File(prefixDir, "var/cache/apt/archives").apply { mkdirs() }
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
 
@@ -73,14 +78,27 @@ class TermuxPackageManager(
         val clean = commandName.trim()
         if (clean.isBlank() || clean.contains('/')) return null
         val binFile = File(prefixBinDir, clean)
-        return binFile.takeIf { it.isFile && it.canExecute() && !isWrapperStub(it) }
+        if (binFile.isFile && binFile.canExecute() && !isWrapperStub(binFile)) {
+            return binFile
+        }
+        val nativeBin = nativeLibraryDir
+            ?.takeIf { it.isDirectory }
+            ?.let { File(it, "libjcode_bin_${clean.replace('-', '_')}.so") }
+        if (nativeBin != null && nativeBin.isFile && nativeBin.canExecute()) {
+            return nativeBin
+        }
+        return null
     }
 
     fun isCommandAvailableInPrefix(commandName: String): Boolean =
         resolvePrefixBinary(commandName) != null
 
     fun listInstalledPrefixBinaries(): List<String> =
-        prefixBinDir.listFiles()?.filter { it.isFile }?.map { it.name }?.sorted().orEmpty()
+        prefixBinDir.listFiles()
+            ?.filter { it.isFile && !isWrapperStub(it) }
+            ?.map { it.name }
+            ?.sorted()
+            .orEmpty()
 
     fun listInstalledPackageRecords(): List<InstalledPkgRecord> =
         loadOrInitDb().installed.values.sortedBy { it.name.lowercase() }
@@ -88,98 +106,113 @@ class TermuxPackageManager(
     fun getInstalledPackageFiles(packageName: String): List<String> {
         val clean = packageName.trim()
         val rec = loadOrInitDb().installed.values.firstOrNull { it.name.equals(clean, true) } ?: return emptyList()
-        val files = mutableListOf(
-            "${prefixDir.absolutePath}/var/lib/dpkg/${rec.name}/manifest.json",
-            "${prefixDir.absolutePath}/var/lib/dpkg/${rec.name}/status"
-        )
-        val docReadme = File(prefixDir, "share/doc/${rec.name}/README")
-        if (docReadme.isFile) files += docReadme.absolutePath
-        binariesForPackage(rec.name).forEach { bin ->
-            val binFile = File(prefixBinDir, bin)
-            if (binFile.isFile) files += binFile.absolutePath
-        }
-        return files
+        val listFile = File(dpkgInfoDir, "${rec.name}.list")
+        if (!listFile.isFile) return emptyList()
+        val base = TermuxEnvironmentInitializer.canonicalTermuxAppPath(prefixDir.absolutePath)
+        return listFile.readLines(Charsets.UTF_8)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .map { rel -> "$base/$rel" }
+    }
+
+    fun verifySha256(bytes: ByteArray, expectedHex: String): Boolean {
+        val cleanExpected = expectedHex.trim().lowercase()
+        if (cleanExpected.isEmpty()) return true
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        val actualHex = digest.joinToString("") { "%02x".format(it) }
+        return actualHex == cleanExpected
     }
 
     private fun isWrapperStub(file: File): Boolean = runCatching {
-        val head = file.bufferedReader().use { r ->
-            buildString {
-                repeat(3) {
-                    val line = r.readLine() ?: return@repeat
-                    appendLine(line)
-                }
-            }
-        }
+        if (file.length() > 512L) return@runCatching false
+        val head = file.readText(Charsets.UTF_8)
         head.contains("# JCode Bionic tool wrapper:") || head.contains("# JCode shared \$PREFIX binary:")
     }.getOrDefault(false)
 
     suspend fun updateIndex(customRepoUrl: String? = null): PkgCommandResult = withContext(Dispatchers.IO) {
         val db = loadOrInitDb()
         val repos = if (!customRepoUrl.isNullOrBlank()) {
+            val cleanUrl = customRepoUrl.trim().trimEnd('/')
+            requireValidRepoUrl(cleanUrl)?.let { err ->
+                return@withContext PkgCommandResult(false, error = err)
+            }
             listOf(
                 PkgRepositoryConfig(
-                    name = "custom-termux",
-                    url = customRepoUrl.trim().trimEnd('/'),
+                    name = "jcode-bionic-custom",
+                    url = cleanUrl,
                     distribution = "stable",
                     component = "main",
                     enabled = true
                 )
-            ) + db.repositories.filterNot { it.name == "custom-termux" }
+            ) + db.repositories.filterNot { it.name == "jcode-bionic-custom" }
         } else {
-            db.repositories
+            syncRepositoriesFromSourcesList(db.repositories)
         }
 
         val logs = mutableListOf<String>()
-        val mergedByName = db.repoIndex.associateBy { it.name }.toMutableMap()
+        val mergedByName = mutableMapOf<String, PkgPackageMetadata>()
         val updatedRepos = mutableListOf<PkgRepositoryConfig>()
         var remoteFetchedCount = 0
+        var successfulRepos = 0
 
         for (repo in repos.filter { it.enabled }) {
             val arch = deviceArch
-            val plainUrl = "${repo.url.trimEnd('/')}/dists/${repo.distribution}/${repo.component}/binary-$arch/Packages"
-            val gzUrl = "$plainUrl.gz"
+            val base = repo.url.trimEnd('/')
+            val candidates = listOf(
+                "$base/dists/${repo.distribution}/${repo.component}/binary-$arch/Packages.gz" to true,
+                "$base/dists/${repo.distribution}/${repo.component}/binary-$arch/Packages" to false,
+                "$base/Packages.gz" to true,
+                "$base/Packages" to false
+            )
 
-            val fetchResult = runCatching {
-                fetchPackagesText(gzUrl, gzipped = true) ?: fetchPackagesText(plainUrl, gzipped = false)
-            }
-            fetchResult.onSuccess { rawPackages ->
-                if (!rawPackages.isNullOrBlank()) {
-                    val parsed = parseAptPackagesIndex(rawPackages, repo.url)
-                    if (parsed.isNotEmpty()) {
-                        parsed.forEach { mergedByName[it.name] = it }
-                        remoteFetchedCount += parsed.size
-                        logs += "Hit: ${repo.name} ($arch) -> ${parsed.size} packages indexed"
-                        updatedRepos += repo.copy(lastUpdatedMillis = System.currentTimeMillis(), lastError = "")
-                    } else {
-                        logs += "Hit: ${repo.name} -> 0 packages parsed; keeping Bionic index"
-                        updatedRepos += repo.copy(lastUpdatedMillis = System.currentTimeMillis(), lastError = "")
-                    }
-                } else {
-                    logs += "Get: ${repo.name} unreachable; synchronized local Android/Bionic catalog (${mergedByName.size} packages)"
-                    updatedRepos += repo.copy(lastUpdatedMillis = System.currentTimeMillis(), lastError = "Offline fallback")
+            var fetchedText: String? = null
+            var lastErr: String? = null
+            for ((url, gz) in candidates) {
+                val attempt = runCatching { fetchPackagesText(url, gzipped = gz) }
+                attempt.onSuccess { txt ->
+                    if (!txt.isNullOrBlank()) fetchedText = txt
+                }.onFailure { err ->
+                    lastErr = err.message ?: "HTTP error"
                 }
-            }.onFailure { err ->
-                logs += "Warn: ${repo.name} (${err.message ?: "network error"}); using verified local Bionic index (${mergedByName.size} packages)"
-                updatedRepos += repo.copy(lastUpdatedMillis = System.currentTimeMillis(), lastError = err.message ?: "Sync error")
+                if (fetchedText != null) break
+            }
+
+            if (!fetchedText.isNullOrBlank()) {
+                val parsed = parseAptPackagesIndex(fetchedText!!, repo.url)
+                parsed.forEach { mergedByName[it.name] = it }
+                remoteFetchedCount += parsed.size
+                successfulRepos++
+                logs += "Hit: ${repo.name} ($arch) -> ${parsed.size} package(s) indexed"
+                updatedRepos += repo.copy(lastUpdatedMillis = System.currentTimeMillis(), lastError = "")
+            } else {
+                val reason = lastErr ?: "Repository unreachable or returned no Packages index"
+                logs += "Err: ${repo.name} ($reason)"
+                updatedRepos += repo.copy(lastUpdatedMillis = System.currentTimeMillis(), lastError = reason)
             }
         }
 
-        val now = System.currentTimeMillis()
-        val summary = if (remoteFetchedCount > 0) {
-            "Synced $remoteFetchedCount remote + ${mergedByName.size} total Bionic packages ($deviceArch)."
+        val effectiveIndex = if (mergedByName.isNotEmpty()) {
+            mergedByName.values.sortedBy { it.name }
         } else {
-            "Synchronized ${mergedByName.size} verified Android/Bionic packages ($deviceArch)."
+            db.repoIndex
+        }
+        val now = System.currentTimeMillis()
+        val summary = if (successfulRepos > 0) {
+            "Synced $remoteFetchedCount Bionic package(s) for $deviceArch from $successfulRepos repository(ies)."
+        } else {
+            "Failed to reach configured APT repository (${updatedRepos.firstOrNull()?.url ?: TermuxEnvironmentInitializer.DEFAULT_JCODE_APT_REPO}). Use 'dpkg -i <file.deb>' for local packages or set a reachable repo URL."
         }
         val nextDb = db.copy(
             repositories = updatedRepos.ifEmpty { db.repositories },
-            repoIndex = mergedByName.values.sortedBy { it.name },
+            repoIndex = effectiveIndex,
             lastSyncMillis = now,
             lastSyncMessage = summary
         )
         saveDb(nextDb)
         PkgCommandResult(
-            success = true,
-            output = (logs + summary).joinToString("\n")
+            success = successfulRepos > 0,
+            output = (logs + summary).joinToString("\n"),
+            error = if (successfulRepos > 0) "" else summary
         )
     }
 
@@ -211,6 +244,74 @@ class TermuxPackageManager(
         resolvePlanInternal(targetNames, db)
     }
 
+    suspend fun installLocalDeb(
+        debFile: File,
+        expectedSha256: String? = null,
+        isExplicit: Boolean = true
+    ): PkgCommandResult = withContext(Dispatchers.IO) {
+        if (!debFile.isFile) {
+            return@withContext PkgCommandResult(false, error = "dpkg: error processing archive '${debFile.path}': No such file")
+        }
+        val bytes = runCatching { debFile.readBytes() }.getOrElse { err ->
+            return@withContext PkgCommandResult(false, error = "dpkg: failed reading '${debFile.name}': ${err.message}")
+        }
+        if (!expectedSha256.isNullOrBlank() && !verifySha256(bytes, expectedSha256)) {
+            return@withContext PkgCommandResult(false, error = "dpkg: SHA-256 verification failed for '${debFile.name}'.")
+        }
+
+        val control = runCatching { DebArchiveExtractor.inspectControlOnly(bytes) }.getOrElse { err ->
+            return@withContext PkgCommandResult(false, error = "dpkg: '${debFile.name}' is not a valid .deb: ${err.message}")
+        }
+        val meta = PkgPackageMetadata(
+            name = control.packageName,
+            version = control.version,
+            architecture = control.architecture,
+            minAndroidApi = 24,
+            downloadSizeBytes = bytes.size.toLong(),
+            installedSizeBytes = control.installedSizeBytes,
+            dependencies = control.depends,
+            conflicts = control.conflicts,
+            provides = control.provides,
+            section = control.section,
+            description = control.description,
+            filename = debFile.absolutePath,
+            sha256 = sha256Hex(bytes),
+            repoUrl = "local"
+        )
+        if (!isCompatibleWithAndroid(meta)) {
+            return@withContext PkgCommandResult(
+                false,
+                error = "dpkg: package architecture (${control.architecture}) does not match system ($deviceArch)."
+            )
+        }
+
+        val outcome = runCatching { DebArchiveExtractor.extractToPrefix(bytes, prefixDir) }.getOrElse { err ->
+            return@withContext PkgCommandResult(false, error = "dpkg: extraction failed for '${control.packageName}': ${err.message}")
+        }
+
+        val db = loadOrInitDb()
+        writeDpkgPackageMetadata(outcome, db.installed)
+        val installedRecord = InstalledPkgRecord(
+            name = control.packageName,
+            version = control.version,
+            architecture = control.architecture,
+            dependencies = control.depends,
+            installedSizeBytes = outcome.control.installedSizeBytes.coerceAtLeast(outcome.totalBytesWritten),
+            isExplicit = isExplicit,
+            status = PkgInstallStatus.INSTALLED
+        )
+        val nextInstalled = db.installed + (control.packageName to installedRecord)
+        val nextIndex = (db.repoIndex.filterNot { it.name == control.packageName } + meta).sortedBy { it.name }
+        writeDpkgStatusFile(nextInstalled, nextIndex)
+        saveDb(db.copy(installed = nextInstalled, repoIndex = nextIndex))
+
+        PkgCommandResult(
+            success = true,
+            output = "Unpacking ${control.packageName} (${control.version}) [${control.architecture}]...\n" +
+                "Setting up ${control.packageName} (${outcome.extractedRelativeFiles.size} files extracted to \$PREFIX)."
+        )
+    }
+
     suspend fun install(targetNames: List<String>): PkgCommandResult = withContext(Dispatchers.IO) {
         if (targetNames.isEmpty()) {
             return@withContext PkgCommandResult(false, error = "Usage: pkg install <package> [package2...]")
@@ -221,7 +322,7 @@ class TermuxPackageManager(
         if (plan.missingDependencies.isNotEmpty()) {
             return@withContext PkgCommandResult(
                 false,
-                error = "Unable to locate package(s): ${plan.missingDependencies.joinToString(", ")}. Run 'pkg update' first."
+                error = "Unable to locate package(s): ${plan.missingDependencies.joinToString(", ")}. Run 'pkg update' or install a local .deb via 'dpkg -i <file.deb>'."
             )
         }
         if (plan.incompatiblePackages.isNotEmpty()) {
@@ -241,7 +342,7 @@ class TermuxPackageManager(
         val logs = mutableListOf<String>()
         val requestedSet = targetNames.map { it.lowercase() }.toSet()
 
-        logs += "Architecture: $deviceArch · Android API ${Build.VERSION.SDK_INT} (Bionic libc, isolated from PRoot APT)"
+        logs += "Architecture: $deviceArch · Android API ${Build.VERSION.SDK_INT} (Android/Bionic \$PREFIX)"
         logs += "Dependency resolution order: ${plan.orderedPackages.joinToString(" -> ") { "${it.name} (${it.version})" }}"
 
         for (pkg in plan.orderedPackages) {
@@ -251,36 +352,30 @@ class TermuxPackageManager(
                 logs += "${pkg.name} is already the newest version (${pkg.version})."
                 continue
             }
-            val writeRes = provisionPackageFiles(pkg)
-            if (writeRes.isFailure) {
-                installedMap[pkg.name] = InstalledPkgRecord(
-                    name = pkg.name,
-                    version = pkg.version,
-                    architecture = pkg.architecture,
-                    dependencies = pkg.dependencies,
-                    installedSizeBytes = 0L,
-                    isExplicit = pkg.name.lowercase() in requestedSet,
-                    status = PkgInstallStatus.BROKEN
-                )
-                saveDb(db.copy(installed = installedMap))
+            val downloadAndExtract = downloadVerifyAndExtractPackage(pkg)
+            if (downloadAndExtract.isFailure) {
+                val errMsg = downloadAndExtract.exceptionOrNull()?.message ?: "unknown error"
                 return@withContext PkgCommandResult(
                     false,
                     output = logs.joinToString("\n"),
-                    error = "Failed installing '${pkg.name}': ${writeRes.exceptionOrNull()?.message}. Run 'pkg repair ${pkg.name}' to recover."
+                    error = "Failed installing '${pkg.name}': $errMsg"
                 )
             }
+            val outcome = downloadAndExtract.getOrThrow()
+            writeDpkgPackageMetadata(outcome, installedMap)
             installedMap[pkg.name] = InstalledPkgRecord(
                 name = pkg.name,
                 version = pkg.version,
                 architecture = pkg.architecture,
                 dependencies = pkg.dependencies,
-                installedSizeBytes = pkg.installedSizeBytes,
+                installedSizeBytes = outcome.control.installedSizeBytes.coerceAtLeast(outcome.totalBytesWritten),
                 isExplicit = existing?.isExplicit ?: (pkg.name.lowercase() in requestedSet),
                 status = PkgInstallStatus.INSTALLED
             )
-            logs += "Unpacking ${pkg.name} (${pkg.version}) [${pkg.architecture}]... Setting up ${pkg.name}."
+            logs += "Unpacking ${pkg.name} (${pkg.version}) [${pkg.architecture}]... Setting up ${pkg.name} (${outcome.extractedRelativeFiles.size} files)."
         }
 
+        writeDpkgStatusFile(installedMap, db.repoIndex)
         saveDb(db.copy(installed = installedMap))
         PkgCommandResult(true, logs.joinToString("\n"))
     }
@@ -305,12 +400,11 @@ class TermuxPackageManager(
         val installedMap = db.installed.toMutableMap()
         val logs = mutableListOf<String>()
         val removeSet = targetNames.map { it.lowercase() }.toSet()
+        val prefixCan = prefixDir.canonicalFile
 
         for (rawName in targetNames) {
             val key = installedMap.keys.firstOrNull { it.equals(rawName, ignoreCase = true) }
-            if (key == null) {
-                return@withContext PkgCommandResult(false, error = "Package '$rawName' is not installed.")
-            }
+                ?: return@withContext PkgCommandResult(false, error = "Package '$rawName' is not installed.")
             if (!force) {
                 val reverseDeps = installedMap.values
                     .filter { it.name.lowercase() !in removeSet && it.dependencies.any { d -> cleanDepName(d).equals(key, ignoreCase = true) } }
@@ -322,16 +416,33 @@ class TermuxPackageManager(
                     )
                 }
             }
-            File(installedPrefixDir, key).deleteRecursively()
-            File(prefixDir, "share/doc/$key").deleteRecursively()
-            binariesForPackage(key).forEach { binName ->
-                val f = File(prefixBinDir, binName)
-                if (f.isFile && isWrapperStub(f)) f.delete()
+
+            val listFile = File(dpkgInfoDir, "$key.list")
+            var removedFiles = 0
+            if (listFile.isFile) {
+                val relPaths = listFile.readLines(Charsets.UTF_8).map { it.trim() }.filter { it.isNotEmpty() }
+                for (rel in relPaths) {
+                    val target = File(prefixCan, rel)
+                    if (target.toPath().normalize().startsWith(prefixCan.toPath().normalize()) && target.exists()) {
+                        if (target.delete()) removedFiles++
+                    }
+                    // Clean empty leaf directories strictly inside $PREFIX
+                    var parent = target.parentFile
+                    while (parent != null && parent != prefixCan && parent.list().isNullOrEmpty()) {
+                        val next = parent.parentFile
+                        parent.delete()
+                        parent = next
+                    }
+                }
             }
+            listFile.delete()
+            File(dpkgInfoDir, "$key.control").delete()
+            File(dpkgDir, key).deleteRecursively()
             installedMap.remove(key)
-            logs += "Removing $key..."
+            logs += "Removing $key ($removedFiles file(s) deleted from \$PREFIX)..."
         }
 
+        writeDpkgStatusFile(installedMap, db.repoIndex)
         saveDb(db.copy(installed = installedMap))
         PkgCommandResult(true, logs.joinToString("\n"))
     }
@@ -350,29 +461,28 @@ class TermuxPackageManager(
         }
 
         if (candidates.isEmpty()) {
-            return@withContext PkgCommandResult(true, "All ${installedMap.size} installed Android/Bionic packages passed integrity checks.")
+            return@withContext PkgCommandResult(true, "All ${installedMap.size} installed Android/Bionic package(s) passed integrity checks.")
         }
 
         val logs = mutableListOf<String>()
         for (rec in candidates) {
-            val meta = db.repoIndex.firstOrNull { it.name == rec.name }
-            if (meta != null) {
-                // Reinstall missing dependencies + package itself
-                val res = install(listOf(meta.name))
+            val cachedDeb = File(cacheDir, "${rec.name}_${rec.version}.deb")
+            if (cachedDeb.isFile) {
+                val res = installLocalDeb(cachedDeb, isExplicit = rec.isExplicit)
                 if (!res.success) return@withContext res
-                logs += "Repaired '${meta.name}' (${meta.version}) and verified dependencies."
+                logs += "Repaired '${rec.name}' (${rec.version}) from cached .deb archive."
             } else {
-                val repairedMeta = PkgPackageMetadata(
-                    name = rec.name,
-                    version = rec.version,
-                    architecture = rec.architecture,
-                    dependencies = rec.dependencies,
-                    installedSizeBytes = rec.installedSizeBytes
-                )
-                provisionPackageFiles(repairedMeta).getOrThrow()
-                installedMap[rec.name] = rec.copy(status = PkgInstallStatus.INSTALLED)
-                saveDb(db.copy(installed = installedMap))
-                logs += "Repaired local metadata for '${rec.name}'."
+                val meta = db.repoIndex.firstOrNull { it.name == rec.name }
+                if (meta != null && meta.filename.isNotBlank()) {
+                    val res = install(listOf(meta.name))
+                    if (!res.success) return@withContext res
+                    logs += "Repaired '${meta.name}' (${meta.version}) from repository .deb archive."
+                } else {
+                    return@withContext PkgCommandResult(
+                        false,
+                        error = "Cannot repair '${rec.name}': no cached .deb or downloadable repository URL found."
+                    )
+                }
             }
         }
         PkgCommandResult(true, logs.joinToString("\n"))
@@ -381,8 +491,9 @@ class TermuxPackageManager(
     suspend fun markBrokenForDiagnostics(packageName: String) = withContext(Dispatchers.IO) {
         val db = loadOrInitDb()
         val rec = db.installed[packageName] ?: return@withContext
-        File(installedPrefixDir, packageName).deleteRecursively()
+        File(dpkgInfoDir, "$packageName.list").delete()
         val next = db.installed + (packageName to rec.copy(status = PkgInstallStatus.BROKEN))
+        writeDpkgStatusFile(next, db.repoIndex)
         saveDb(db.copy(installed = next))
     }
 
@@ -430,8 +541,8 @@ class TermuxPackageManager(
                 ?.split(',')
                 ?.mapNotNull { cleanDepName(it).takeIf { s -> s.isNotBlank() } }
                 .orEmpty()
-            val dlSize = fields["Size"]?.toLongOrNull() ?: 512_000L
-            val instSizeKb = fields["Installed-Size"]?.toLongOrNull() ?: 1024L
+            val dlSize = fields["Size"]?.toLongOrNull() ?: 0L
+            val instSizeKb = fields["Installed-Size"]?.toLongOrNull() ?: 0L
 
             parsed += PkgPackageMetadata(
                 name = pkgName,
@@ -502,96 +613,99 @@ class TermuxPackageManager(
     private fun isCompatibleWithAndroid(pkg: PkgPackageMetadata): Boolean {
         val archOk = pkg.architecture.equals("all", ignoreCase = true) ||
             pkg.architecture.equals(deviceArch, ignoreCase = true) ||
-            (deviceArch == "aarch64" && pkg.architecture.equals("arm64", ignoreCase = true)) ||
+            (deviceArch == "aarch64" && (pkg.architecture.equals("arm64", ignoreCase = true) || pkg.architecture.equals("arm64-v8a", ignoreCase = true))) ||
             (deviceArch.contains("x86") && pkg.architecture.contains("x86", ignoreCase = true))
         val apiOk = Build.VERSION.SDK_INT >= pkg.minAndroidApi
         return archOk && apiOk
     }
 
-    private fun provisionPackageFiles(pkg: PkgPackageMetadata): Result<Unit> = runCatching {
+    private fun downloadVerifyAndExtractPackage(pkg: PkgPackageMetadata): Result<DebInstallOutcome> = runCatching {
         prefixDir.mkdirs()
         prefixBinDir.mkdirs()
         prefixLibDir.mkdirs()
         prefixEtcDir.mkdirs()
-        val pkgDir = File(installedPrefixDir, pkg.name).apply { mkdirs() }
-        if (pkg.filename.startsWith("http://") || pkg.filename.startsWith("https://")) {
-            val req = Request.Builder().url(pkg.filename).header("User-Agent", "JCode-Pkg/1.0").build()
+        cacheDir.mkdirs()
+
+        val cachedDeb = File(cacheDir, "${pkg.name}_${pkg.version}.deb")
+        val downloadUrl = when {
+            pkg.filename.startsWith("http://") || pkg.filename.startsWith("https://") -> pkg.filename
+            pkg.filename.isNotBlank() && pkg.repoUrl.startsWith("http") ->
+                "${pkg.repoUrl.trimEnd('/')}/${pkg.filename.trimStart('/')}"
+            else -> ""
+        }
+
+        val debBytes: ByteArray = if (cachedDeb.isFile && (pkg.sha256.isBlank() || verifySha256(cachedDeb.readBytes(), pkg.sha256))) {
+            cachedDeb.readBytes()
+        } else if (downloadUrl.isNotBlank()) {
+            val req = Request.Builder().url(downloadUrl).header("User-Agent", "JCode-APT/1.0").build()
             httpClient.newCall(req).execute().use { resp ->
-                require(resp.isSuccessful) { "HTTP ${resp.code} fetching ${pkg.filename}" }
+                require(resp.isSuccessful) { "HTTP ${resp.code} fetching $downloadUrl" }
                 val bytes = resp.body?.bytes() ?: ByteArray(0)
                 require(bytes.isNotEmpty()) { "Empty archive returned for ${pkg.name}" }
-                File(cacheDir, "${pkg.name}_${pkg.version}.deb").writeBytes(bytes)
+                require(verifySha256(bytes, pkg.sha256)) {
+                    "SHA-256 mismatch for ${pkg.name} (${pkg.version})"
+                }
+                cachedDeb.writeBytes(bytes)
+                bytes
             }
+        } else {
+            error("No downloadable .deb archive configured for '${pkg.name}' (run 'pkg update <repo_url>' or install via 'dpkg -i <file.deb>').")
         }
-        File(pkgDir, "manifest.json").writeText(json.encodeToString(pkg))
-        File(pkgDir, "status").writeText("install ok installed\nPackage: ${pkg.name}\nVersion: ${pkg.version}\nArchitecture: ${pkg.architecture}\n")
-        val docDir = File(prefixDir, "share/doc/${pkg.name}").apply { mkdirs() }
-        File(docDir, "README").writeText("${pkg.name} ${pkg.version} (${pkg.architecture})\n${pkg.description}\n")
-        // Only register $PREFIX/bin entrypoints for tools that JCode genuinely implements in-process;
-        // never generate fake exec-bash wrapper stubs for unbundled runtimes/compilers.
-        implementedBinariesForPackage(pkg.name).forEach { binName ->
-            val binFile = File(prefixBinDir, binName)
-            if (!binFile.exists()) {
-                binFile.writeText("#!${prefixBinDir.absolutePath}/sh\n# JCode Bionic tool wrapper: $binName (${pkg.name} ${pkg.version})\n")
-            }
-            binFile.setExecutable(true, false)
-        }
+
+        DebArchiveExtractor.extractToPrefix(debBytes, prefixDir)
     }
 
-    private fun implementedBinariesForPackage(packageName: String): List<String> = when (packageName.lowercase()) {
-        "bash" -> listOf("bash", "sh")
-        "openssh" -> listOf("ssh", "ssh-keygen")
-        "coreutils" -> listOf(
-            "ls", "cat", "cp", "mv", "mkdir", "rmdir", "touch", "rm", "head", "tail", "wc",
-            "chmod", "date", "uname", "env", "printenv", "basename", "dirname", "realpath",
-            "stat", "sort", "uniq", "tr", "cut", "du", "df", "whoami", "id"
+    private fun writeDpkgPackageMetadata(outcome: DebInstallOutcome, @Suppress("UNUSED_PARAMETER") currentInstalled: Map<String, InstalledPkgRecord>) {
+        dpkgInfoDir.mkdirs()
+        val pkgName = outcome.control.packageName
+        File(dpkgInfoDir, "$pkgName.list").writeText(
+            outcome.extractedRelativeFiles.joinToString("\n") + "\n",
+            Charsets.UTF_8
         )
-        "findutils" -> listOf("find")
-        "gawk" -> listOf("awk", "gawk")
-        "tar" -> listOf("tar")
-        "gzip" -> listOf("gzip", "gunzip")
-        "grep" -> listOf("grep", "egrep")
-        "sed" -> listOf("sed")
-        "less" -> listOf("less")
-        "curl" -> listOf("curl")
-        "wget" -> listOf("wget")
-        "git" -> listOf("git")
-        "nano" -> listOf("nano")
-        "vim" -> listOf("vim", "vi")
-        else -> emptyList()
+        val controlText = outcome.control.rawControlText.ifBlank {
+            buildString {
+                appendLine("Package: ${outcome.control.packageName}")
+                appendLine("Version: ${outcome.control.version}")
+                appendLine("Architecture: ${outcome.control.architecture}")
+                appendLine("Section: ${outcome.control.section}")
+                if (outcome.control.depends.isNotEmpty()) appendLine("Depends: ${outcome.control.depends.joinToString(", ")}")
+                appendLine("Description: ${outcome.control.description}")
+            }
+        }
+        File(dpkgInfoDir, "$pkgName.control").writeText(controlText, Charsets.UTF_8)
     }
 
-    private fun binariesForPackage(packageName: String): List<String> = when (packageName.lowercase()) {
-        "bash" -> listOf("bash", "sh")
-        "nodejs", "nodejs-lts" -> listOf("node", "npm", "npx")
-        "python" -> listOf("python", "python3", "pip", "pip3")
-        "openssh" -> listOf("ssh", "ssh-keygen", "scp", "sftp")
-        "php" -> listOf("php", "composer")
-        "ruby" -> listOf("ruby", "bundle", "gem")
-        "openjdk-17" -> listOf("java", "javac")
-        "kotlin" -> listOf("kotlin", "kotlinc")
-        "clang" -> listOf("clang", "clang++", "clangd")
-        "rust" -> listOf("rustc", "cargo")
-        "golang" -> listOf("go", "gofmt")
-        "coreutils" -> listOf("ls", "cat", "cp", "mv", "mkdir", "rmdir", "touch", "rm", "head", "tail", "wc", "chmod", "date", "uname", "env", "printenv", "basename", "dirname", "realpath", "stat", "sort", "uniq", "tr", "cut", "du", "df", "whoami", "id")
-        "findutils" -> listOf("find", "xargs")
-        "gawk" -> listOf("awk", "gawk")
-        "tar" -> listOf("tar")
-        "gzip" -> listOf("gzip", "gunzip", "zcat")
-        "grep" -> listOf("grep", "egrep", "fgrep")
-        "sed" -> listOf("sed")
-        "less" -> listOf("less")
-        "jq-custom" -> listOf("jq")
-        else -> listOf(packageName.lowercase())
+    private fun writeDpkgStatusFile(
+        installed: Map<String, InstalledPkgRecord>,
+        repoIndex: List<PkgPackageMetadata>
+    ) {
+        dpkgDir.mkdirs()
+        val stanzas = installed.values.sortedBy { it.name }.joinToString("\n\n") { rec ->
+            val meta = repoIndex.firstOrNull { it.name == rec.name }
+            val state = if (rec.status == PkgInstallStatus.BROKEN) "install reinstreq half-installed" else "install ok installed"
+            buildString {
+                appendLine("Package: ${rec.name}")
+                appendLine("Status: $state")
+                appendLine("Architecture: ${rec.architecture}")
+                appendLine("Version: ${rec.version}")
+                if (rec.dependencies.isNotEmpty()) appendLine("Depends: ${rec.dependencies.joinToString(", ")}")
+                appendLine("Installed-Size: ${(rec.installedSizeBytes / 1024L).coerceAtLeast(1L)}")
+                if (!meta?.description.isNullOrBlank()) append("Description: ${meta?.description}")
+            }.trimEnd()
+        }
+        dpkgStatusFile.writeText(if (stanzas.isBlank()) "" else "$stanzas\n", Charsets.UTF_8)
     }
 
     private fun isPackageHealthyOnDisk(packageName: String): Boolean {
-        val pkgDir = File(installedPrefixDir, packageName)
-        return File(pkgDir, "manifest.json").isFile && File(pkgDir, "status").isFile
+        val listFile = File(dpkgInfoDir, "$packageName.list")
+        if (!listFile.isFile) return false
+        val listedFiles = listFile.readLines(Charsets.UTF_8).map { it.trim() }.filter { it.isNotEmpty() }
+        if (listedFiles.isEmpty()) return true
+        return listedFiles.all { rel -> File(prefixDir, rel).exists() }
     }
 
     private fun fetchPackagesText(url: String, gzipped: Boolean): String? {
-        val req = Request.Builder().url(url).header("User-Agent", "JCode-Pkg/1.0").build()
+        val req = Request.Builder().url(url).header("User-Agent", "JCode-APT/1.0").build()
         httpClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return null
             val body = resp.body ?: return null
@@ -604,68 +718,79 @@ class TermuxPackageManager(
     }
 
     private fun loadOrInitDb(): PkgDbDisk {
-        val baselineCatalog = defaultBionicCatalog()
+        val defaultRepos = defaultRepositories()
         if (dbFile.exists()) {
-            runCatching {
-                val loaded = json.decodeFromString<PkgDbDisk>(dbFile.readText())
-                if (loaded.repoIndex.isNotEmpty()) {
-                    // Ensure newly added baseline catalog entries exist without overwriting user state
-                    val mergedCatalog = (loaded.repoIndex + baselineCatalog.filter { b ->
-                        loaded.repoIndex.none { it.name == b.name }
-                    }).sortedBy { it.name }
-                    return if (mergedCatalog.size != loaded.repoIndex.size) {
-                        val next = loaded.copy(repoIndex = mergedCatalog)
-                        dbFile.writeText(json.encodeToString(next))
-                        next
-                    } else loaded
+            val loaded = runCatching { json.decodeFromString<PkgDbDisk>(dbFile.readText()) }.getOrNull()
+            if (loaded != null) {
+                // Prune any legacy pre-seeded fake records whose dpkg metadata (.list/.control) do not exist on disk
+                val verifiedInstalled = loaded.installed.filter { (pkgName, rec) ->
+                    rec.status == PkgInstallStatus.BROKEN ||
+                        File(dpkgInfoDir, "$pkgName.list").isFile ||
+                        File(dpkgInfoDir, "$pkgName.control").isFile
                 }
+                val repos = syncRepositoriesFromSourcesList(loaded.repositories.ifEmpty { defaultRepos })
+                val sanitized = loaded.copy(
+                    repositories = repos,
+                    installed = verifiedInstalled
+                )
+                if (sanitized != loaded) {
+                    dbFile.writeText(json.encodeToString(sanitized))
+                }
+                return sanitized
             }
         }
-        val arch = deviceArch
         val initial = PkgDbDisk(
-            repositories = listOf(
-                PkgRepositoryConfig(
-                    name = "termux-main",
-                    url = "https://packages-cf.termux.dev/apt/termux-main",
-                    distribution = "stable",
-                    component = "main",
-                    enabled = true,
-                    lastUpdatedMillis = System.currentTimeMillis()
-                )
-            ),
-            repoIndex = baselineCatalog,
-            installed = mapOf(
-                "bash" to InstalledPkgRecord("bash", "5.2.37", arch, listOf("libandroid-support", "ncurses"), 1_900_000L, status = PkgInstallStatus.INSTALLED),
-                "coreutils" to InstalledPkgRecord("coreutils", "9.6", arch, listOf("libgmp"), 3_100_000L, status = PkgInstallStatus.INSTALLED),
-                "ncurses" to InstalledPkgRecord("ncurses", "6.5", arch, emptyList(), 980_000L, isExplicit = false, status = PkgInstallStatus.INSTALLED),
-                "libandroid-support" to InstalledPkgRecord("libandroid-support", "29", arch, emptyList(), 120_000L, isExplicit = false, status = PkgInstallStatus.INSTALLED),
-                "libgmp" to InstalledPkgRecord("libgmp", "6.3.0", arch, emptyList(), 480_000L, isExplicit = false, status = PkgInstallStatus.INSTALLED),
-                "ca-certificates" to InstalledPkgRecord("ca-certificates", "20241223", "all", emptyList(), 320_000L, isExplicit = false, status = PkgInstallStatus.INSTALLED),
-                "openssl" to InstalledPkgRecord("openssl", "3.4.0", arch, listOf("ca-certificates"), 5_600_000L, isExplicit = false, status = PkgInstallStatus.INSTALLED),
-                "libcurl" to InstalledPkgRecord("libcurl", "8.11.1", arch, listOf("openssl"), 1_150_000L, isExplicit = false, status = PkgInstallStatus.INSTALLED),
-                "git" to InstalledPkgRecord("git", "2.48.1", arch, listOf("libcurl", "openssl"), 14_800_000L, status = PkgInstallStatus.INSTALLED),
-                "curl" to InstalledPkgRecord("curl", "8.11.1", arch, listOf("libcurl", "openssl"), 680_000L, status = PkgInstallStatus.INSTALLED),
-                "wget" to InstalledPkgRecord("wget", "1.25.0", arch, listOf("openssl"), 1_240_000L, status = PkgInstallStatus.INSTALLED),
-                "openssh" to InstalledPkgRecord("openssh", "9.9p1", arch, listOf("openssl"), 3_800_000L, status = PkgInstallStatus.INSTALLED),
-                "nano" to InstalledPkgRecord("nano", "8.3", arch, listOf("ncurses"), 1_050_000L, status = PkgInstallStatus.INSTALLED),
-                "vim" to InstalledPkgRecord("vim", "9.1.0950", arch, listOf("ncurses"), 6_400_000L, status = PkgInstallStatus.INSTALLED),
-                "grep" to InstalledPkgRecord("grep", "3.11", arch, emptyList(), 620_000L, status = PkgInstallStatus.INSTALLED),
-                "sed" to InstalledPkgRecord("sed", "4.9", arch, emptyList(), 440_000L, status = PkgInstallStatus.INSTALLED),
-                "gawk" to InstalledPkgRecord("gawk", "5.3.1", arch, listOf("libgmp"), 1_400_000L, status = PkgInstallStatus.INSTALLED),
-                "findutils" to InstalledPkgRecord("findutils", "4.10.0", arch, emptyList(), 720_000L, status = PkgInstallStatus.INSTALLED),
-                "tar" to InstalledPkgRecord("tar", "1.35", arch, emptyList(), 980_000L, status = PkgInstallStatus.INSTALLED),
-                "gzip" to InstalledPkgRecord("gzip", "1.13", arch, emptyList(), 290_000L, status = PkgInstallStatus.INSTALLED),
-                "less" to InstalledPkgRecord("less", "668", arch, listOf("ncurses"), 360_000L, status = PkgInstallStatus.INSTALLED)
-            ),
-            lastSyncMillis = System.currentTimeMillis(),
-            lastSyncMessage = "Initialized Android/Bionic Termux-compatible package catalog."
+            repositories = syncRepositoriesFromSourcesList(defaultRepos),
+            repoIndex = emptyList(),
+            installed = emptyMap(),
+            lastSyncMillis = 0L,
+            lastSyncMessage = "No repository index synced yet. Run 'pkg update' or install a local archive via 'dpkg -i <file.deb>'."
         )
-        // Ensure baseline package manifests and $PREFIX/bin executables exist on disk
-        initial.installed.keys.forEach { name ->
-            initial.repoIndex.firstOrNull { it.name == name }?.let { provisionPackageFiles(it) }
-        }
         dbFile.writeText(json.encodeToString(initial))
         return initial
+    }
+
+    private fun defaultRepositories(): List<PkgRepositoryConfig> = listOf(
+        PkgRepositoryConfig(
+            name = "jcode-bionic",
+            url = TermuxEnvironmentInitializer.DEFAULT_JCODE_APT_REPO,
+            distribution = "stable",
+            component = "main",
+            enabled = true
+        )
+    )
+
+    private fun syncRepositoriesFromSourcesList(existing: List<PkgRepositoryConfig>): List<PkgRepositoryConfig> {
+        val sourcesFile = File(prefixEtcDir, "apt/sources.list")
+        val parsedSources = if (sourcesFile.isFile) {
+            sourcesFile.readLines(Charsets.UTF_8)
+                .map { it.trim() }
+                .filter { it.startsWith("deb ") }
+                .mapIndexedNotNull { idx, line ->
+                    val parts = line.split(Regex("\\s+"))
+                    if (parts.size >= 4) {
+                        val url = parts[1].trimEnd('/')
+                        PkgRepositoryConfig(
+                            name = if (idx == 0) "jcode-bionic" else "jcode-repo-$idx",
+                            url = url,
+                            distribution = parts[2],
+                            component = parts[3],
+                            enabled = true
+                        )
+                    } else null
+                }
+        } else emptyList()
+
+        if (parsedSources.isEmpty()) return existing.ifEmpty { defaultRepositories() }
+        val customEntries = existing.filter { it.name == "jcode-bionic-custom" && it.enabled }
+        return (customEntries + parsedSources).distinctBy { "${it.url}|${it.distribution}|${it.component}" }
+    }
+
+    private fun requireValidRepoUrl(url: String): String? {
+        if (!url.startsWith("https://") && !url.startsWith("http://")) {
+            return "Repository URL must start with http:// or https://"
+        }
+        return null
     }
 
     private fun saveDb(db: PkgDbDisk) {
@@ -674,7 +799,22 @@ class TermuxPackageManager(
     }
 
     private fun buildSnapshot(db: PkgDbDisk): PkgDatabaseSnapshot {
-        val packages = db.repoIndex.map { meta ->
+        val allMetaByName = LinkedHashMap<String, PkgPackageMetadata>()
+        db.repoIndex.forEach { allMetaByName[it.name] = it }
+        db.installed.values.forEach { rec ->
+            if (rec.name !in allMetaByName) {
+                allMetaByName[rec.name] = PkgPackageMetadata(
+                    name = rec.name,
+                    version = rec.version,
+                    architecture = rec.architecture,
+                    installedSizeBytes = rec.installedSizeBytes,
+                    dependencies = rec.dependencies,
+                    section = "installed",
+                    description = "Installed Bionic package (${rec.architecture})"
+                )
+            }
+        }
+        val packages = allMetaByName.values.sortedBy { it.name }.map { meta ->
             val rec = db.installed[meta.name]
             val healthy = rec != null && rec.status != PkgInstallStatus.BROKEN && isPackageHealthyOnDisk(meta.name)
             val status = when {
@@ -701,6 +841,9 @@ class TermuxPackageManager(
             androidApi = Build.VERSION.SDK_INT
         )
     }
+
+    private fun sha256Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
     private fun cleanDepName(raw: String): String =
         raw.trim().substringBefore('(').substringBefore(':').trim()
@@ -732,46 +875,5 @@ class TermuxPackageManager(
             abis.any { it.contains("x86_64", ignoreCase = true) } -> "x86_64"
             else -> "aarch64"
         }
-    }
-
-    private fun defaultBionicCatalog(): List<PkgPackageMetadata> {
-        val repo = "https://packages-cf.termux.dev/apt/termux-main"
-        val arch = deviceArch
-        return listOf(
-            PkgPackageMetadata("libandroid-support", "29", arch, 24, 48_000, 120_000, emptyList(), section = "libs", description = "Support library for Android Bionic", repoUrl = repo),
-            PkgPackageMetadata("ncurses", "6.5", arch, 24, 340_000, 980_000, emptyList(), section = "libs", description = "Terminal handling library", repoUrl = repo),
-            PkgPackageMetadata("libgmp", "6.3.0", arch, 24, 190_000, 480_000, emptyList(), section = "libs", description = "GNU multiple precision arithmetic library", repoUrl = repo),
-            PkgPackageMetadata("openssl", "3.4.0", arch, 24, 2_100_000, 5_600_000, listOf("ca-certificates"), section = "libs", description = "TLS/SSL and cryptography toolkit for Android Bionic", repoUrl = repo),
-            PkgPackageMetadata("ca-certificates", "20241223", "all", 24, 140_000, 320_000, emptyList(), section = "misc", description = "Common CA certificates PEM bundle", repoUrl = repo),
-            PkgPackageMetadata("libcurl", "8.11.1", arch, 24, 420_000, 1_150_000, listOf("openssl"), section = "libs", description = "Multi-protocol file transfer library", repoUrl = repo),
-            PkgPackageMetadata("bash", "5.2.37", arch, 24, 720_000, 1_900_000, listOf("libandroid-support", "ncurses"), section = "shells", description = "GNU Bourne-Again Shell", repoUrl = repo),
-            PkgPackageMetadata("coreutils", "9.6", arch, 24, 1_120_000, 3_100_000, listOf("libgmp"), section = "utils", description = "GNU core file, shell and text utilities", repoUrl = repo),
-            PkgPackageMetadata("grep", "3.11", arch, 24, 240_000, 620_000, emptyList(), section = "utils", description = "GNU grep, egrep and fgrep pattern matcher", repoUrl = repo),
-            PkgPackageMetadata("sed", "4.9", arch, 24, 180_000, 440_000, emptyList(), section = "utils", description = "GNU stream editor", repoUrl = repo),
-            PkgPackageMetadata("gawk", "5.3.1", arch, 24, 520_000, 1_400_000, listOf("libgmp"), section = "utils", description = "GNU awk pattern scanning and processing language", repoUrl = repo),
-            PkgPackageMetadata("findutils", "4.10.0", arch, 24, 280_000, 720_000, emptyList(), section = "utils", description = "GNU find and xargs utilities", repoUrl = repo),
-            PkgPackageMetadata("tar", "1.35", arch, 24, 390_000, 980_000, emptyList(), section = "utils", description = "GNU tar archive utility", repoUrl = repo),
-            PkgPackageMetadata("gzip", "1.13", arch, 24, 120_000, 290_000, emptyList(), section = "utils", description = "GNU compression utilities", repoUrl = repo),
-            PkgPackageMetadata("less", "668", arch, 24, 140_000, 360_000, listOf("ncurses"), section = "utils", description = "Terminal pager program similar to more", repoUrl = repo),
-            PkgPackageMetadata("curl", "8.11.1", arch, 24, 290_000, 680_000, listOf("libcurl", "openssl"), section = "net", description = "Command line tool for transferring data with URLs", repoUrl = repo),
-            PkgPackageMetadata("wget", "1.25.0", arch, 24, 460_000, 1_240_000, listOf("openssl"), section = "net", description = "Network utility to retrieve files from the Web", repoUrl = repo),
-            PkgPackageMetadata("openssh", "9.9p1", arch, 24, 1_380_000, 3_800_000, listOf("openssl"), section = "net", description = "OpenSSH client, ssh-keygen, and secure transfer tools", repoUrl = repo),
-            PkgPackageMetadata("git", "2.48.1", arch, 24, 4_900_000, 14_800_000, listOf("libcurl", "openssl"), section = "devel", description = "Fast, scalable, distributed revision control system", repoUrl = repo),
-            PkgPackageMetadata("vim", "9.1.0950", arch, 24, 2_200_000, 6_400_000, listOf("ncurses"), section = "editors", description = "Vi IMproved terminal text editor", repoUrl = repo),
-            PkgPackageMetadata("nano", "8.3", arch, 24, 380_000, 1_050_000, listOf("ncurses"), section = "editors", description = "Small, friendly text editor", repoUrl = repo),
-            PkgPackageMetadata("python", "3.12.8", arch, 24, 16_800_000, 52_000_000, listOf("openssl", "ncurses"), section = "lang", description = "Python 3 programming language with pip", repoUrl = repo),
-            PkgPackageMetadata("nodejs", "22.12.0", arch, 24, 19_400_000, 58_000_000, listOf("openssl"), conflicts = listOf("nodejs-lts"), section = "lang", description = "JavaScript runtime built on Chrome V8 with npm", repoUrl = repo),
-            PkgPackageMetadata("nodejs-lts", "20.18.2", arch, 24, 18_100_000, 54_000_000, listOf("openssl"), conflicts = listOf("nodejs"), section = "lang", description = "Node.js LTS JavaScript runtime with npm", repoUrl = repo),
-            PkgPackageMetadata("php", "8.4.2", arch, 24, 14_500_000, 44_000_000, listOf("openssl", "libcurl"), section = "lang", description = "Server-side HTML-embedded scripting language", repoUrl = repo),
-            PkgPackageMetadata("ruby", "3.3.6", arch, 24, 12_200_000, 38_000_000, listOf("openssl"), section = "lang", description = "Dynamic programming language with Bundler", repoUrl = repo),
-            PkgPackageMetadata("openjdk-17", "17.0.13", arch, 24, 68_000_000, 195_000_000, listOf("libandroid-support"), section = "lang", description = "OpenJDK 17 Development Kit for ARM64 Android", repoUrl = repo),
-            PkgPackageMetadata("kotlin", "2.1.0", "all", 24, 42_000_000, 96_000_000, listOf("openjdk-17"), section = "lang", description = "Kotlin compiler and runtime tooling", repoUrl = repo),
-            PkgPackageMetadata("clang", "19.1.6", arch, 24, 84_000_000, 260_000_000, listOf("libandroid-support"), section = "devel", description = "C, C++, and Objective-C compiler + clangd LSP", repoUrl = repo),
-            PkgPackageMetadata("cmake", "3.31.3", arch, 24, 11_400_000, 36_000_000, listOf("libcurl"), section = "devel", description = "Cross-platform make/build configuration system", repoUrl = repo),
-            PkgPackageMetadata("ninja", "1.12.1", arch, 24, 420_000, 1_100_000, emptyList(), section = "devel", description = "Small build system with a focus on speed", repoUrl = repo),
-            PkgPackageMetadata("rust", "1.84.0", arch, 24, 92_000_000, 285_000_000, listOf("clang"), section = "lang", description = "Systems programming language + cargo package manager", repoUrl = repo),
-            PkgPackageMetadata("golang", "1.23.4", arch, 24, 58_000_000, 180_000_000, listOf("clang"), section = "lang", description = "Go programming language compiler toolchain", repoUrl = repo),
-            PkgPackageMetadata("proot", "5.1.107", arch, 24, 340_000, 920_000, listOf("libandroid-support"), section = "utils", description = "User-space chroot/mount --bind for isolated Debian/Ubuntu Linux", repoUrl = repo)
-        )
     }
 }

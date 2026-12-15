@@ -5,7 +5,6 @@ import com.example.core.model.TerminalLevel
 import com.example.core.model.TerminalLevelSpec
 import com.example.settings.SettingsRepository
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
@@ -26,34 +25,6 @@ private data class LevelManifest(
     val tools: List<String>,
     val rootRequired: Boolean = false,
     val sourceUrl: String = ""
-)
-
-@Serializable
-private data class ProotAptDb(
-    val distro: String = "Debian 12 (bookworm) / Ubuntu 24.04 PRoot",
-    val arch: String = "arm64",
-    val installedPackages: MutableMap<String, String> = mutableMapOf(
-        "apt" to "2.9.8",
-        "bash" to "5.2.21-2",
-        "dpkg" to "1.22.6",
-        "coreutils" to "9.4-3ubuntu6",
-        "gnu-keyring" to "2024.1"
-    ),
-    val availablePackages: Map<String, String> = mapOf(
-        "build-essential" to "12.10ubuntu1",
-        "gcc" to "4:13.2.0-7ubuntu1",
-        "g++" to "4:13.2.0-7ubuntu1",
-        "gdb" to "15.0.50-1",
-        "nginx" to "1.24.0-2ubuntu7",
-        "python3-full" to "3.12.3-0ubuntu2",
-        "postgresql-client" to "16+257build1",
-        "tigervnc-standalone-server" to "1.13.1+dfsg-2",
-        "xfce4-session" to "4.18.3-1",
-        "htop" to "3.3.0-4",
-        "curl" to "8.5.0-2ubuntu10",
-        "git" to "1:2.43.0-1ubuntu7"
-    ),
-    val lastUpdatedMillis: Long = 0L
 )
 
 class LinuxRuntimeManager(
@@ -109,14 +80,14 @@ class LinuxRuntimeManager(
         ),
         TerminalLevelSpec(
             level = TerminalLevel.LEVEL_5_FULL_LINUX,
-            summaryEn = "Complete user-space Linux distribution (Debian/Ubuntu) via PRoot with isolated APT, GNU toolchain, server tools, and optional X11/VNC GUI.",
-            summaryId = "Distribusi Linux user-space lengkap (Debian/Ubuntu) melalui PRoot dengan APT terisolasi, GNU tools, server tools, dan GUI X11/VNC opsional.",
+            summaryEn = "Full Android/Bionic ARM64 environment backed by custom .deb packages in \$PREFIX and native APK jniLibs.",
+            summaryId = "Lingkungan penuh Android/Bionic ARM64 berbasis paket .deb di \$PREFIX dan biner native APK jniLibs.",
             tools = listOf(
-                "Debian / Ubuntu via PRoot", "Isolated APT package manager", "GNU development tools",
-                "Linux compilers & libraries", "Linux server & admin tools", "Optional X11/VNC GUI"
+                "Bionic ARM64 toolchain", "Real dpkg / pkg .deb packages", "Clang & CMake (when installed)",
+                "Python / Node.js (when installed)", "JNI PTY native shell"
             ),
-            androidNoteEn = "Runs in a strictly isolated Linux PRoot environment. Uses Debian/Ubuntu APT separately from Android Bionic 'pkg'.",
-            androidNoteId = "Berjalan di lingkungan Linux PRoot terisolasi. Menggunakan APT Debian/Ubuntu terpisah dari 'pkg' Android Bionic."
+            androidNoteEn = "Strictly native Android/Bionic (no PRoot/Debian). Missing native binaries return exit code 127.",
+            androidNoteId = "Murni native Android/Bionic (tanpa PRoot/Debian). Biner yang belum terpasang mengembalikan kode keluar 127."
         )
     )
 
@@ -186,8 +157,7 @@ class LinuxRuntimeManager(
                 }
                 installProgressFlow.value = Triple(level, 0.78f, "Registering Level $level manifest...")
             } else {
-                delay(180)
-                installProgressFlow.value = Triple(level, 0.55f, "Provisioning ${spec.level.displayName} toolkit...")
+                installProgressFlow.value = Triple(level, 0.55f, "Saving ${spec.level.displayName} profile manifest...")
             }
 
             val manifest = LevelManifest(
@@ -200,12 +170,7 @@ class LinuxRuntimeManager(
             )
             File(levelDir, "level_manifest.json").writeText(json.encodeToString(manifest))
 
-            if (level == 5) {
-                initProotRootfs(levelDir)
-            }
-
-            installProgressFlow.value = Triple(level, 0.92f, "Finalizing Level $level environment...")
-            delay(100)
+            installProgressFlow.value = Triple(level, 0.92f, "Finalizing Level $level profile...")
 
             val updatedUrls = if (urlToUse.isNotBlank()) {
                 current.levelArchiveUrls + (level to urlToUse)
@@ -255,9 +220,6 @@ class LinuxRuntimeManager(
                     sourceUrl = current.levelArchiveUrls[level].orEmpty()
                 )
                 manifestFile.writeText(json.encodeToString(manifest))
-            }
-            if (level == 5) {
-                initProotRootfs(levelDir)
             }
             installProgressFlow.value = Triple(level, 0.9f, "Repair complete for Level $level.")
             val next = current.copy(
@@ -343,67 +305,6 @@ class LinuxRuntimeManager(
                 activeRuntimeName = "Level 1 · Basic Terminal"
             )
         )
-    }
-
-    /**
-     * Executes Level 5 Debian/Ubuntu PRoot APT commands inside `level_5/rootfs_debian`,
-     * strictly isolated from Termux Android/Bionic `pkg`.
-     */
-    suspend fun executeProotApt(cmd: String, args: List<String>): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
-            val levelDir = File(runtimeDir, "level_5").apply { mkdirs() }
-            val aptDbFile = initProotRootfs(levelDir)
-            val db = json.decodeFromString<ProotAptDb>(aptDbFile.readText())
-            val sub = args.firstOrNull()?.lowercase().orEmpty()
-
-            if (cmd == "dpkg") {
-                return@runCatching if (sub == "-l" || sub == "--list") {
-                    db.installedPackages.entries.joinToString("\n") { (p, v) -> "ii  $p  $v  ${db.arch}" }
-                } else {
-                    "dpkg (Debian/Ubuntu PRoot · isolated from Android pkg): ${db.installedPackages.size} packages installed."
-                }
-            }
-
-            when (sub) {
-                "update" -> {
-                    val updated = db.copy(lastUpdatedMillis = System.currentTimeMillis())
-                    aptDbFile.writeText(json.encodeToString(updated))
-                    "Hit:1 http://ports.ubuntu.com/ubuntu-ports noble InRelease\nReading package lists... Done (${db.availablePackages.size} Linux packages indexed in PRoot)."
-                }
-                "install" -> {
-                    val pkgName = args.getOrNull(1)?.takeIf { !it.startsWith("-") }
-                        ?: return@runCatching "Usage: apt install <debian-package>"
-                    val ver = db.availablePackages[pkgName] ?: "1.0-jcode-proot"
-                    db.installedPackages[pkgName] = ver
-                    aptDbFile.writeText(json.encodeToString(db))
-                    "Reading package lists... Done\nSetting up $pkgName ($ver) inside PRoot Debian/Ubuntu (isolated from Android pkg)."
-                }
-                "remove", "purge" -> {
-                    val pkgName = args.getOrNull(1) ?: return@runCatching "Usage: apt remove <debian-package>"
-                    if (db.installedPackages.remove(pkgName) != null) {
-                        aptDbFile.writeText(json.encodeToString(db))
-                        "Removing $pkgName inside PRoot Linux..."
-                    } else {
-                        "Package '$pkgName' is not installed in PRoot Linux."
-                    }
-                }
-                "list" -> {
-                    db.installedPackages.entries.joinToString("\n") { (k, v) -> "$k/${db.arch} $v [installed in PRoot]" }
-                }
-                else -> "PRoot ${db.distro} APT ready (${db.installedPackages.size} installed). Try: apt update | apt install build-essential | apt list"
-            }
-        }
-    }
-
-    private fun initProotRootfs(levelDir: File): File {
-        val rootfs = File(levelDir, "rootfs_debian").apply { mkdirs() }
-        File(rootfs, "etc/apt").mkdirs()
-        File(rootfs, "var/lib/apt").mkdirs()
-        val aptDbFile = File(rootfs, "var/lib/apt/proot_apt_db.json")
-        if (!aptDbFile.exists()) {
-            aptDbFile.writeText(json.encodeToString(ProotAptDb()))
-        }
-        return aptDbFile
     }
 
     private fun readManifest(level: Int): LevelManifest? {

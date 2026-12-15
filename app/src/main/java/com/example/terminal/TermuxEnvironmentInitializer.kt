@@ -5,12 +5,13 @@ import java.io.File
 
 /**
  * Ensures JCode's private Termux-compatible Bionic directory tree ($HOME and $PREFIX)
- * is created automatically in app-private storage, non-empty, executable-marked, and
- * preserved safely across restarts and updates without deleting user data.
+ * is created automatically in app-private storage under `com.jcode.editor`, cleans legacy
+ * dummy wrapper scripts without touching user files, and preserves existing configs/packages.
  */
 class TermuxEnvironmentInitializer(
     private val appFilesDir: File,
-    private val pkgManager: TermuxPackageManager
+    private val pkgManager: TermuxPackageManager,
+    private val nativeLibraryDir: File? = null
 ) {
     val homeDir: File = File(appFilesDir, "home")
     val prefixDir: File = pkgManager.getPrefixDir()
@@ -21,7 +22,7 @@ class TermuxEnvironmentInitializer(
     ) {
         migrateLegacyDirectoriesIfNeeded()
 
-        // 1. Create $HOME tree and standard Termux subdirectories
+        // 1. Create $HOME tree and standard Termux subdirectories (non-destructive)
         homeDir.mkdirs()
         listOf(
             ".cache",
@@ -29,13 +30,7 @@ class TermuxEnvironmentInitializer(
             ".local/bin",
             ".local/share",
             ".ssh",
-            "storage",
-            "storage/shared",
-            "storage/downloads",
-            "storage/documents",
-            "storage/pictures",
-            "storage/movies",
-            "storage/music"
+            "storage"
         ).forEach { rel ->
             File(homeDir, rel).mkdirs()
         }
@@ -47,6 +42,7 @@ class TermuxEnvironmentInitializer(
             "bin/applets",
             "etc",
             "etc/apt",
+            "etc/apt/sources.list.d",
             "etc/bash",
             "etc/ssl/certs",
             "include",
@@ -54,7 +50,6 @@ class TermuxEnvironmentInitializer(
             "lib",
             "lib/pkgconfig",
             "lib/node_modules",
-            "lib/python3.12",
             "libexec",
             "libexec/git-core",
             "opt",
@@ -65,6 +60,9 @@ class TermuxEnvironmentInitializer(
             "tmp",
             "var",
             "var/lib/dpkg",
+            "var/lib/dpkg/info",
+            "var/lib/dpkg/updates",
+            "var/lib/apt/lists",
             "var/cache/apt/archives",
             "var/log",
             "var/run"
@@ -72,20 +70,35 @@ class TermuxEnvironmentInitializer(
             File(prefixDir, rel).mkdirs()
         }
 
-        val prefixPath = prefixDir.absolutePath
-        val homePath = homeDir.absolutePath
+        val prefixPath = canonicalTermuxAppPath(prefixDir.canonicalPath)
+        val homePath = canonicalTermuxAppPath(homeDir.canonicalPath)
         val arch = pkgManager.deviceArch
+        val nativeLibPath = nativeLibraryDir?.takeIf { it.isDirectory }?.canonicalPath
 
         // 3. Seed non-destructive $PREFIX config & runtime files (preserve user modifications)
+        val ldPath = buildList {
+            add("$prefixPath/lib")
+            if (!nativeLibPath.isNullOrBlank()) add(nativeLibPath)
+        }.joinToString(":")
+
+        val pathValue = buildList {
+            add("$prefixPath/bin")
+            add("$prefixPath/bin/applets")
+            add("$homePath/.local/bin")
+            if (!nativeLibPath.isNullOrBlank()) add(nativeLibPath)
+            add("/system/bin")
+            add("/system/xbin")
+        }.joinToString(":")
+
         writeIfMissing(
             File(prefixDir, "etc/profile"),
             """
-            # JCode Termux-compatible Bionic shell profile
+            # JCode Termux-compatible Bionic shell profile (com.jcode.editor)
             export PREFIX="$prefixPath"
             export HOME="$homePath"
             export TMPDIR="$prefixPath/tmp"
-            export PATH="$prefixPath/bin:$prefixPath/bin/applets:$homePath/.local/bin:/system/bin:/system/xbin"
-            export LD_LIBRARY_PATH="$prefixPath/lib"
+            export PATH="$pathValue"
+            export LD_LIBRARY_PATH="$ldPath"
             export SHELL="$prefixPath/bin/bash"
             export TERM="xterm-256color"
             export LANG="en_US.UTF-8"
@@ -100,7 +113,7 @@ class TermuxEnvironmentInitializer(
         writeIfMissing(
             File(prefixDir, "etc/bash.bashrc"),
             """
-            # System-wide bashrc for JCode Bionic Terminal
+            # System-wide bashrc for JCode Bionic Terminal (com.jcode.editor)
             shopt_compat=termux-bionic
             alias ll='ls -la'
             alias la='ls -A'
@@ -110,16 +123,26 @@ class TermuxEnvironmentInitializer(
         writeIfMissing(
             File(prefixDir, "etc/motd"),
             """
-            Welcome to JCode Termux-Compatible Terminal!
+            Welcome to JCode Terminal (Android/Bionic · com.jcode.editor)!
             Arch: $arch | HOME=$homePath | PREFIX=$prefixPath
-            Package manager: pkg search <query> | pkg install <pkg> | pkg update
-            Android storage: cd /sdcard | cd ~/storage/shared | termux-setup-storage
+            Package manager: pkg search <query> | pkg install <pkg> | dpkg -i <file.deb>
+            Android storage: cd /sdcard | cd ~/storage/shared | jcode-setup-storage
             """.trimIndent() + "\n"
         )
-        writeIfMissing(
-            File(prefixDir, "etc/apt/sources.list"),
-            "deb https://packages-cf.termux.dev/apt/termux-main stable main\n"
-        )
+
+        val sourcesList = File(prefixDir, "etc/apt/sources.list")
+        val legacyDefaultSource = "deb https://packages-cf.termux.dev/apt/termux-main stable main"
+        val jcodeRepoLine = "deb $DEFAULT_JCODE_APT_REPO stable main\n"
+        if (!sourcesList.exists()) {
+            sourcesList.parentFile?.mkdirs()
+            sourcesList.writeText(jcodeRepoLine, Charsets.UTF_8)
+        } else {
+            val currentSrc = runCatching { sourcesList.readText(Charsets.UTF_8).trim() }.getOrDefault("")
+            if (currentSrc == legacyDefaultSource) {
+                sourcesList.writeText(jcodeRepoLine, Charsets.UTF_8)
+            }
+        }
+
         writeIfMissing(
             File(prefixDir, "etc/resolv.conf"),
             "nameserver 8.8.8.8\nnameserver 1.1.1.1\n"
@@ -133,6 +156,7 @@ class TermuxEnvironmentInitializer(
             """
             #ifndef JCODE_BIONIC_ENV_H
             #define JCODE_BIONIC_ENV_H
+            #define JCODE_PACKAGE_ID "com.jcode.editor"
             #define JCODE_TERMUX_PREFIX "$prefixPath"
             #define JCODE_TERMUX_ARCH "$arch"
             #endif
@@ -146,7 +170,7 @@ class TermuxEnvironmentInitializer(
             libdir=${'$'}{exec_prefix}/lib
             includedir=${'$'}{prefix}/include
             Name: jcode-bionic
-            Description: JCode Android Bionic Runtime Environment
+            Description: JCode Android Bionic Runtime Environment (com.jcode.editor)
             Version: 1.0.0
             """.trimIndent() + "\n"
         )
@@ -155,24 +179,21 @@ class TermuxEnvironmentInitializer(
             "Optional toolchain root for JCode ($prefixPath/opt)\n"
         )
         writeIfMissing(
-            File(prefixDir, "libexec/git-core/.git-core-ready"),
-            "JCode Git core helpers (Eclipse JGit + Bionic bridge)\n"
-        )
-        writeIfMissing(
-            File(prefixDir, "share/doc/README.termux"),
-            "JCode Termux-Compatible Bionic Environment\nPREFIX=$prefixPath\nHOME=$homePath\n"
+            File(prefixDir, "share/doc/README.jcode"),
+            "JCode Termux-Compatible Bionic Environment (com.jcode.editor)\nPREFIX=$prefixPath\nHOME=$homePath\n"
         )
         writeIfMissing(
             File(prefixDir, "share/terminfo/x/xterm-256color"),
             "xterm-256color|JCode XTerm 256-color terminal\n"
         )
+        writeIfMissing(File(prefixDir, "tmp/.keep"), "")
         writeIfMissing(
-            File(prefixDir, "tmp/.keep"),
+            File(prefixDir, "var/lib/dpkg/status"),
             ""
         )
         writeIfMissing(
             File(prefixDir, "var/log/jcode-terminal.log"),
-            "Initialized JCode Termux-compatible environment ($arch)\n"
+            "Initialized JCode Bionic environment ($arch · com.jcode.editor)\n"
         )
 
         // 4. Seed non-destructive $HOME config files
@@ -215,25 +236,25 @@ class TermuxEnvironmentInitializer(
             File(homeDir, ".ssh/config"),
             "Host *\n  AddKeysToAgent yes\n"
         )
-        writeIfMissing(
-            File(homeDir, "storage/.jcode_storage_map"),
-            "shared=/storage/emulated/0\ndownloads=/storage/emulated/0/Download\ndocuments=/storage/emulated/0/Documents\npictures=/storage/emulated/0/Pictures\nmovies=/storage/emulated/0/Movies\nmusic=/storage/emulated/0/Music\n"
-        )
 
-        // 5. Ensure core $PREFIX/bin entrypoints exist and are marked executable
-        val binDir = pkgManager.getPrefixBinDir()
-        listOf(
-            "bash", "sh", "pkg", "apt", "apt-get", "dpkg", "termux-setup-storage",
-            "which", "whereis", "env", "printenv", "uname", "date", "chmod",
-            "less", "rmdir", "sed", "awk", "tar", "gzip", "gunzip"
-        ).forEach { tool ->
-            val target = File(binDir, tool)
-            if (!target.exists()) {
-                target.writeText("#!$prefixPath/bin/sh\n# JCode Bionic tool wrapper: $tool\n")
+        // 5. Remove legacy placeholder wrapper stubs so missing native binaries return honest 127
+        cleanupLegacyWrapperStubs(pkgManager.getPrefixBinDir())
+    }
+
+    private fun cleanupLegacyWrapperStubs(binDir: File) {
+        if (!binDir.isDirectory) return
+        binDir.listFiles()?.forEach { file ->
+            if (file.isFile && isLegacyCommentWrapper(file)) {
+                runCatching { file.delete() }
             }
-            target.setExecutable(true, false)
         }
     }
+
+    private fun isLegacyCommentWrapper(file: File): Boolean = runCatching {
+        if (file.length() > 512L) return@runCatching false
+        val text = file.readText(Charsets.UTF_8)
+        text.contains("# JCode Bionic tool wrapper:") || text.contains("# JCode shared \$PREFIX binary:")
+    }.getOrDefault(false)
 
     private fun migrateLegacyDirectoriesIfNeeded() {
         val legacyHome = File(appFilesDir, "jcode_home")
@@ -264,6 +285,21 @@ class TermuxEnvironmentInitializer(
         if (!file.exists()) {
             file.parentFile?.mkdirs()
             file.writeText(content, Charsets.UTF_8)
+        }
+    }
+
+    companion object {
+        const val JCODE_APP_PACKAGE_ID = "com.jcode.editor"
+        const val DEFAULT_JCODE_APT_REPO = "https://jcode.editor/apt/jcode-bionic"
+
+        fun canonicalTermuxAppPath(path: String): String {
+            val user0Prefix = "/data/user/0/$JCODE_APP_PACKAGE_ID/"
+            val dataPrefix = "/data/data/$JCODE_APP_PACKAGE_ID/"
+            return when {
+                path == "/data/user/0/$JCODE_APP_PACKAGE_ID" -> "/data/data/$JCODE_APP_PACKAGE_ID"
+                path.startsWith(user0Prefix) -> dataPrefix + path.removePrefix(user0Prefix)
+                else -> path
+            }
         }
     }
 }

@@ -318,27 +318,4 @@ internal object CommandToolHandlers {
             )
         }.getOrElse { TerminalCommandOutput(stderr = "ssh-keygen: ${it.message}") }
     }
-
-    suspend fun handleLevel5Linux(
-        linuxRuntimeManager: LinuxRuntimeManager?,
-        cmd: String,
-        args: List<String>
-    ): TerminalCommandOutput {
-        return when (cmd) {
-            "uname" -> TerminalCommandOutput(stdout = "Linux jcode-proot 6.1-android14 #1 SMP PREEMPT aarch64 GNU/Linux")
-            "proot" -> TerminalCommandOutput(stdout = "PRoot Debian/Ubuntu user-space runtime (Level 5 Full Linux Environment · isolated from Android pkg).")
-            "apt", "apt-get", "dpkg" -> {
-                if (linuxRuntimeManager != null) {
-                    linuxRuntimeManager.executeProotApt(cmd, args).fold(
-                        onSuccess = { TerminalCommandOutput(stdout = it) },
-                        onFailure = { TerminalCommandOutput(stderr = it.message ?: "$cmd failed.") }
-                    )
-                } else {
-                    TerminalCommandOutput(stdout = "$cmd (Level 5 Debian/Ubuntu PRoot package manager · isolated from Android pkg).")
-                }
-            }
-            "vncserver", "startx" -> TerminalCommandOutput(stdout = "Optional X11/VNC Linux GUI controller ready (DISPLAY=:0, port 5901) in Level 5 Full Linux Environment.")
-            else -> TerminalCommandOutput(stdout = "$cmd ready in Level 5 Full Linux Environment (${TerminalLevel.LEVEL_5_FULL_LINUX.displayName}).")
-        }
-    }
 }

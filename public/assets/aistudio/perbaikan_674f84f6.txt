@@ -1,0 +1,838 @@
+FINAL PROMPT — PEMBENAHAN TOTAL JCODE INTEGRATED TERMINAL BERBASIS TERMUX
+
+Lakukan audit dan perbaikan menyeluruh terhadap sistem Integrated Terminal JCode. Tujuan utama adalah menjadikan terminal JCode memiliki kemampuan, struktur filesystem, perilaku shell, dan package management yang mendekati Termux pada Android.
+
+JANGAN MENGUBAH ARAH ARSITEKTUR MENJADI PRoot, Debian, ATAU UBUNTU SEBAGAI FONDASI UTAMA.
+
+JCode harus menggunakan pendekatan native Android/Bionic sebagaimana Termux. Tidak membutuhkan root dan seluruh environment harus berada di direktori privat aplikasi JCode.
+
+Prioritaskan implementasi sebenarnya, bukan simulasi perintah, output palsu, atau sekadar perubahan UI.
+
+1. PERTAHANKAN STRUKTUR HOME DAN PREFIX SEPERTI TERMUX
+
+Pertahankan struktur direktori utama JCode berikut:
+
+/data/data/com.jcode.editor/ └── files/ ├── home/ │ ├── .bashrc │ ├── .profile │ ├── .bash_history │ ├── .config/ │ ├── .local/ │ ├── .ssh/ │ └── storage/ │ └── usr/ ├── bin/ ├── etc/ ├── include/ ├── lib/ ├── libexec/ ├── opt/ ├── share/ ├── tmp/ └── var/ 
+
+Gunakan konfigurasi:
+
+HOME=/data/data/com.jcode.editor/files/home PREFIX=/data/data/com.jcode.editor/files/usr 
+
+Ketentuan:
+
+Jangan memindahkan HOME ke /sdcard atau Shared Storage.
+
+Jangan membuat root filesystem Linux terpisah.
+
+Jangan menggunakan folder penyimpanan Android sebagai pengganti HOME.
+
+Pertahankan seluruh konfigurasi, SSH keys, Git configuration, npm configuration, riwayat Bash, dan file pengguna.
+
+Jangan menghapus atau membuat ulang HOME dan PREFIX tanpa migrasi serta backup.
+
+Pastikan semua instalasi paket berada di dalam PREFIX.
+
+Pertahankan struktur dan mekanisme direktori seperti Termux.
+
+Penting mengenai path Android: /data/data/com.jcode.editor dan /data/user/0/com.jcode.editor dapat menunjuk ke lokasi aplikasi yang sama. Gunakan /data/data/com.jcode.editor/files/ sebagai path logis kanonis JCode, tetapi jangan menganggap kedua representasi tersebut sebagai dua filesystem berbeda. Hindari membuat direktori duplikat akibat normalisasi path yang salah.
+
+2. AUDIT DAN PEMBANGUNAN ULANG SHELL ENGINE
+
+Masalah saat ini:
+
+File berikut ternyata bukan executable sebenarnya:
+
+$PREFIX/bin/bash $PREFIX/bin/git $PREFIX/bin/pkg $PREFIX/bin/apt $PREFIX/bin/dpkg 
+
+Hasil pemeriksaan menunjukkan bahwa beberapa file tersebut hanya berisi shebang dan komentar wrapper JCode.
+
+Bahkan bash --version dapat menampilkan versi Bash, tetapi:
+
+echo "$BASH_VERSION" echo "$BASH" 
+
+menghasilkan nilai kosong.
+
+Ini menunjukkan bahwa versi program yang ditampilkan belum membuktikan executable aslinya berjalan.
+
+A. Bash asli
+
+Sediakan GNU Bash yang benar-benar dikompilasi untuk Android/Bionic dan ABI perangkat yang didukung.
+
+Ketentuan:
+
+Bash harus berupa executable native yang benar-benar dapat dijalankan.
+
+Gunakan binary ARM64 untuk perangkat ARM64.
+
+Pastikan kompatibilitas dengan Android linker dan library Bionic.
+
+Pasang pada $PREFIX/bin/bash.
+
+Pastikan bash --version melaporkan versi executable yang sebenarnya.
+
+Pastikan $BASH_VERSION terisi.
+
+Pastikan $BASH menunjukkan lokasi Bash yang benar.
+
+Pastikan Bash built-in tersedia.
+
+Jangan menggunakan custom command parser sebagai pengganti Bash.
+
+Gunakan Bash sebagai shell utama Integrated Terminal.
+
+B. Gunakan PTY
+
+Implementasikan pseudo-terminal (PTY) untuk menjalankan sesi Bash interaktif.
+
+Pastikan:
+
+Input terminal diteruskan ke proses Bash yang sebenarnya.
+
+Output stdout dan stderr ditampilkan secara langsung.
+
+Exit code dapat dibaca dengan benar.
+
+Ctrl+C menghentikan proses foreground.
+
+Ctrl+D bekerja sesuai perilaku Bash.
+
+Mendukung proses interaktif.
+
+Mendukung command substitution.
+
+Mendukung pipe dan redirection.
+
+Mendukung shell function.
+
+Mendukung for, while, if, case, dan built-in Bash.
+
+Mendukung environment variable dan konfigurasi shell.
+
+Mendukung pengetikan serta paste multi-line.
+
+Jangan memecah seluruh input multi-line secara paksa berdasarkan newline. Serahkan parsing kepada Bash agar blok if, for, fungsi, dan struktur multiline lainnya tetap valid.
+
+C. Pertahankan sesi shell
+
+Gunakan proses Bash persisten.
+
+Jangan membuat proses Bash baru untuk setiap perintah karena akan menghilangkan state shell sebelumnya.
+
+Pastikan:
+
+$PWD bertahan.
+
+Environment variable bertahan.
+
+Riwayat Bash tersimpan.
+
+Direktori kerja tetap sama ketika terminal diminimize.
+
+Proses yang sedang berjalan tetap aktif.
+
+Sesi hanya berakhir ketika pengguna menekan Close atau proses benar-benar berhenti.
+
+3. ENVIRONMENT DAN FILESYSTEM ALA TERMUX
+
+Gunakan environment yang mengikuti konsep Termux.
+
+Pastikan variabel berikut tersedia:
+
+HOME PREFIX PATH SHELL TERM LANG TMPDIR PWD OLDPWD BASH BASH_VERSION LD_LIBRARY_PATH 
+
+Konfigurasi PATH setidaknya mencakup:
+
+$PREFIX/bin $PREFIX/bin/applets $HOME/.local/bin 
+
+Tambahkan direktori lain hanya jika diperlukan oleh implementasi sebenarnya.
+
+Pastikan:
+
+Executable ditemukan melalui PATH.
+
+Shared libraries ditemukan oleh linker.
+
+Shebang script berfungsi.
+
+Symbolic link bekerja.
+
+Absolute path tidak ditambahkan secara keliru ke working directory.
+
+Relative path dihitung dari direktori kerja sebenarnya.
+
+Path dengan spasi dan karakter khusus dapat digunakan.
+
+mkdir, touch, cp, mv, rm, find, grep, sed, awk, tar, gzip, curl, dan utilitas lainnya benar-benar bekerja.
+
+Perbaiki juga akses file sistem:
+
+/dev/null /dev/zero /dev/tty 
+
+Pengujian sebelumnya menghasilkan:
+
+bash: /dev/null: Permission denied 
+
+Hal tersebut tidak boleh terjadi pada proses terminal yang berjalan normal. Gunakan file device Android yang sebenarnya, jangan membuat file reguler palsu sebagai penggantinya.
+
+4. PACKAGE MANAGER SEPERTI TERMUX
+
+Ini merupakan komponen utama JCode.
+
+Gunakan ekosistem package management seperti Termux:
+
+pkg
+
+apt
+
+apt-get
+
+dpkg
+
+Jangan membuat package manager simulasi.
+
+A. Implementasi
+
+Pastikan:
+
+apt merupakan executable yang benar-benar berfungsi.
+
+dpkg merupakan executable yang benar-benar berfungsi.
+
+pkg merupakan frontend shell yang memiliki implementasi nyata, bukan script kosong.
+
+Database paket tersimpan secara persisten.
+
+Repository paket benar-benar tersedia.
+
+Metadata paket dapat diunduh dan diverifikasi.
+
+Dependensi dapat diselesaikan.
+
+File paket benar-benar diekstrak dan dipasang.
+
+Uninstall benar-benar menghapus file paket sesuai database.
+
+PATH diperbarui setelah instalasi.
+
+Tidak ada executable palsu.
+
+Dukung perintah seperti:
+
+pkg update pkg upgrade pkg install bash pkg install git pkg install curl pkg uninstall nama-paket pkg search nama-paket pkg list-installed pkg show nama-paket pkg repair 
+
+Pastikan juga:
+
+apt --version dpkg --version pkg --version 
+
+memberikan informasi yang benar sesuai implementasinya.
+
+B. Gunakan pendekatan build Termux
+
+Gunakan Termux sebagai referensi arsitektur dan sistem build paket.
+
+Namun, jangan asal mengambil binary resmi Termux tanpa pemeriksaan.
+
+Paket harus kompatibel dengan:
+
+Package name : com.jcode.editor HOME : /data/data/com.jcode.editor/files/home PREFIX : /data/data/com.jcode.editor/files/usr ABI : ARM64 Android/Bionic 
+
+Gunakan resep build, konfigurasi prefix, dan dependensi yang sesuai dengan JCode.
+
+Buat repository paket JCode sendiri apabila diperlukan.
+
+Jangan membiarkan binary yang memiliki referensi hardcoded ke /data/data/com.termux/files/usr digunakan tanpa penyesuaian.
+
+Mulailah dengan menyediakan bootstrap environment yang stabil, misalnya:
+
+Bash
+
+Coreutils
+
+Android support libraries
+
+OpenSSL
+
+CA certificates
+
+Curl
+
+Git
+
+OpenSSH
+
+Grep
+
+Sed
+
+Findutils
+
+Tar
+
+Gzip
+
+APT
+
+DPKG
+
+Setelah itu, perluas daftar paket secara bertahap.
+
+5. PERBAIKAN GIT CLI DAN GIT INTEGRATION
+
+Masalah saat ini:
+
+git version 2.46.0 (JCode JGit Android/Bionic) 
+
+Namun:
+
+git -C "$HOME/JCodeTest/GitTest" status 
+
+menghasilkan:
+
+git: '-C' is not a supported git subcommand 
+
+Selain itu, git init menghasilkan lokasi repository yang salah karena absolute path ditambahkan ke direktori kerja saat ini.
+
+A. Gunakan Git CLI asli
+
+Sediakan Git CLI native yang kompatibel dengan Android/Bionic.
+
+Ketentuan:
+
+Jangan menggunakan JGit sebagai pengganti penuh Git CLI.
+
+JGit boleh dipertahankan sebagai komponen tambahan apabila masih diperlukan.
+
+Terminal harus menggunakan Git CLI sebenarnya.
+
+git --version menampilkan versi asli.
+
+git -C harus bekerja.
+
+Absolute path dan relative path harus diproses dengan benar.
+
+Git harus bekerja pada HOME, PREFIX, maupun folder proyek eksternal yang telah diberi akses.
+
+Dukung:
+
+git init git clone git status git add git commit git log git diff git branch git checkout git switch git remote git fetch git pull git push git stash 
+
+Pastikan SSH, HTTPS, OpenSSL, curl, dan autentikasi Git bekerja sesuai dependensi yang tersedia.
+
+B. Satu sumber kebenaran Git
+
+Git Integration pada UI dan Integrated Terminal harus menggunakan repository yang sama.
+
+Pastikan:
+
+Editor mendeteksi perubahan file.
+
+Git UI membaca status aktual.
+
+Terminal membaca status repository yang sama.
+
+Commit melalui terminal terlihat di UI.
+
+Commit melalui UI terlihat di terminal.
+
+Remote dan branch tidak berbeda antara keduanya.
+
+Hindari menyimpan dua database Git yang tidak sinkron.
+
+6. PERBAIKAN MANAGE PROJECT DAN CUSTOM CLONE
+
+Masalah Custom Clone sebelumnya belum terselesaikan.
+
+Saat pengguna melakukan clone menggunakan pilihan Custom, metadata Git tidak tersedia atau tidak terbaca sehingga folder tidak dikenali sebagai repository.
+
+Perbaiki secara menyeluruh.
+
+Ketentuan:
+
+Gunakan perintah Git Clone yang sebenarnya.
+
+Custom hanya menentukan folder atau lokasi tujuan.
+
+Jangan menggunakan ZIP download sebagai pengganti Git Clone.
+
+Pastikan .git terbentuk.
+
+Pastikan remote origin tersedia.
+
+Pastikan branch dan commit history tersedia.
+
+Pastikan repository root terdeteksi.
+
+Pastikan path yang mengandung spasi didukung.
+
+Pastikan Git Integration otomatis mengenali repository.
+
+Pastikan operasi status, add, commit, push, dan pull bekerja.
+
+Gunakan validasi nyata seperti:
+
+git -C "/lokasi/proyek" rev-parse --show-toplevel git -C "/lokasi/proyek" status git -C "/lokasi/proyek" remote -v git -C "/lokasi/proyek" branch 
+
+Jika clone gagal, tampilkan penyebab sebenarnya. Jangan menampilkan status sukses hanya karena folder tujuan berhasil dibuat.
+
+Jangan menimpa atau menghapus folder pengguna tanpa konfirmasi.
+
+7. PERBAIKAN PERIZINAN ANDROID DAN SHARED STORAGE
+
+Masalah saat ini:
+
+Pada pengaturan Android, JCode menampilkan:
+
+Tidak ada izin yang diminta 
+
+Berbeda dengan Termux yang memiliki izin penyimpanan.
+
+Selain itu, hasil pengujian menunjukkan:
+
+✓ Shared storage linked via SAF 
+
+tetapi penulisan melalui:
+
+/storage/emulated/0/JCodeTest 
+
+gagal.
+
+Sementara penulisan pada:
+
+/storage/emulated/0/Jcode 
+
+berhasil.
+
+Artinya, sistem SAF sudah memiliki implementasi awal, tetapi pemetaan izin dan status koneksinya belum akurat.
+
+A. Implementasikan mekanisme izin seperti Termux
+
+Periksa AndroidManifest dan implementasikan permission yang benar sesuai Android version, target SDK, dan kebutuhan akses JCode.
+
+Pertimbangkan:
+
+Runtime permissions untuk media sesuai versi Android.
+
+Akses penyimpanan bersama sesuai mekanisme Android.
+
+MANAGE_EXTERNAL_STORAGE sebagai akses khusus opsional apabila diperlukan untuk pengalaman filesystem langsung seperti Termux dan sesuai kebijakan distribusi aplikasi.
+
+SAF untuk pemilihan folder yang diberikan pengguna.
+
+Jika menggunakan MANAGE_EXTERNAL_STORAGE:
+
+Deklarasikan permission dengan benar.
+
+Arahkan pengguna ke halaman pengaturan khusus Android.
+
+Periksa status melalui API Android yang sebenarnya.
+
+Jangan menganggap permission sudah diberikan sebelum pengguna menyetujuinya.
+
+Jelaskan alasan akses kepada pengguna.
+
+Perhatikan bahwa Android modern tetap membatasi akses terhadap direktori khusus aplikasi lain seperti Android/data dan Android/obb. Jangan menjanjikan akses tanpa batas.
+
+B. Storage Setup seperti Termux
+
+Buat fungsi setup storage yang menyerupai Termux.
+
+Sediakan perintah:
+
+jcode-setup-storage 
+
+Boleh menyediakan:
+
+termux-setup-storage 
+
+sebagai alias kompatibilitas, tetapi harus menggunakan mekanisme implementasi yang sama.
+
+Fungsi ini harus:
+
+Memeriksa status izin.
+
+Meminta pengguna memberikan akses apabila diperlukan.
+
+Membuka folder picker Android melalui integrasi aplikasi.
+
+Menyimpan izin SAF secara persisten.
+
+Menyediakan direktori storage yang sesuai.
+
+Membuat symbolic link hanya untuk path yang benar-benar dapat diakses sebagai filesystem.
+
+Menguji baca dan tulis sebelum menyatakan berhasil.
+
+Memperbarui status jika izin dicabut.
+
+Sediakan struktur seperti:
+
+$HOME/storage/ ├── shared/ ├── downloads/ ├── documents/ ├── pictures/ ├── movies/ └── music/ 
+
+Jika direct filesystem access tersedia, gunakan path Shared Storage sebenarnya.
+
+Jika hanya SAF yang tersedia, pertahankan URI permission dan gunakan Android Document API atau bridge yang nyata. Jangan berpura-pura bahwa content:// URI merupakan path POSIX biasa atau membuat symbolic link palsu.
+
+Untuk pengalaman native terminal seperti Termux, prioritaskan direct filesystem access yang benar-benar diberikan Android. SAF menjadi mekanisme tambahan atau fallback yang tetap jujur terhadap batasannya.
+
+C. Status izin
+
+Buat status yang jelas pada UI, misalnya:
+
+Storage belum diatur.
+
+Menunggu izin pengguna.
+
+Folder tertentu berhasil dihubungkan.
+
+Direct shared storage access aktif.
+
+Izin telah dicabut.
+
+Operasi tulis gagal.
+
+Jangan tampilkan Storage Linked hanya berdasarkan keberadaan folder atau symbolic link.
+
+8. ENVIRONMENT DAN PENGELOLAAN PROYEK
+
+Pastikan struktur environment tidak terpisah antara terminal, Editor, Git, dan Project Manager.
+
+Semua komponen harus mengetahui:
+
+HOME yang sama.
+
+PREFIX yang sama.
+
+Direktori proyek aktif yang sama.
+
+Repository root yang sama.
+
+Environment variable yang konsisten.
+
+Status storage yang sebenarnya.
+
+Ketika terminal dibuka dari sebuah proyek, working directory awal harus mengarah ke folder proyek tersebut jika memang itu konteks pemanggilannya.
+
+Ketika terminal dibuka dari luar proyek, gunakan HOME sebagai direktori awal.
+
+Jangan menggunakan custom path resolver yang mengubah absolute path menjadi relative path.
+
+9. PERBAIKAN TAMPILAN TERMINAL ATAS DAN BAWAH
+
+Pertahankan kedua terminal yang sudah tersedia, tetapi perbaiki fungsinya.
+
+A. Terminal Atas
+
+Ketika dibuka, langsung tampil full-screen.
+
+Ubah fungsi tombol penutup panel menjadi Minimize.
+
+Ketika diminimize, tampilkan indikator kecil TERMINAL ON.
+
+Minimize tidak boleh menghentikan Bash atau proses yang berjalan.
+
+Ketika dibuka kembali, tampilkan sesi sebelumnya.
+
+Riwayat, output, PWD, environment, dan proses harus tetap dipertahankan.
+
+Sediakan tombol Close untuk benar-benar mengakhiri sesi.
+
+B. Terminal Bawah
+
+Hilangkan kotak atau frame input perintah yang terpisah.
+
+Pengguna harus mengetik langsung pada area terminal.
+
+Pastikan:
+
+Prompt berada pada area terminal.
+
+Input langsung menjadi bagian dari terminal.
+
+Enter mengeksekusi perintah.
+
+Output tampil pada area yang sama.
+
+Multiline dan paste berfungsi.
+
+Kursor dapat dipindahkan.
+
+Scrolling dan pemilihan teks tetap tersedia.
+
+Perintah interaktif didukung.
+
+C. Sinkronisasi tampilan
+
+Jika terminal bawah dibuka, terminal atas otomatis disembunyikan.
+
+Jika terminal atas dibuka, terminal bawah otomatis disembunyikan.
+
+Kedua terminal tidak boleh tampil bertabrakan.
+
+Menyembunyikan panel tidak menghentikan sesi.
+
+Setiap sesi harus memiliki pengelolaan proses yang benar.
+
+Gunakan session manager terpusat.
+
+10. JAVA DAN UTILITAS TAMBAHAN
+
+Java bukan prioritas utama, tetapi pastikan arsitektur memungkinkan instalasi Java dan JDK melalui package manager.
+
+Jika paket tersedia:
+
+java -version javac -version 
+
+harus menampilkan informasi nyata.
+
+Jika belum diinstal, tampilkan command not found secara benar.
+
+Jangan mensimulasikan versi Java, Git, atau program lainnya.
+
+11. IDENTITAS PACKAGE APLIKASI
+
+Identitas aplikasi yang digunakan adalah:
+
+com.jcode.editor 
+
+Pastikan konsisten pada:
+
+applicationId.
+
+namespace.
+
+AndroidManifest.
+
+Provider authority.
+
+FileProvider.
+
+Gradle.
+
+Konfigurasi build.
+
+GitHub Actions.
+
+Referensi package yang terkait.
+
+Jika masih ditemukan:
+
+com.aistudio.jcode.m4k9pz 
+
+periksa dan perbarui referensi yang memang harus mengikuti identitas package baru.
+
+Jangan melakukan penggantian teks secara membabi buta.
+
+Pastikan HOME dan PREFIX menggunakan lokasi privat aplikasi berdasarkan package baru.
+
+12. PENGUJIAN WAJIB
+
+Jangan menyatakan perbaikan berhasil sebelum menjalankan pengujian sebenarnya.
+
+A. Environment dan Bash
+
+echo "===== JCODE ENVIRONMENT =====" echo "HOME=$HOME" echo "PREFIX=$PREFIX" echo "PATH=$PATH" echo "SHELL=$SHELL" echo "PWD=$PWD" echo "TMPDIR=$TMPDIR" echo "TERM=$TERM" echo "LANG=$LANG" echo "BASH=$BASH" echo "BASH_VERSION=$BASH_VERSION" bash --version type -a bash type -a git type -a pkg printf "BASH TEST\n" 
+
+Pastikan $BASH_VERSION dan $BASH tidak kosong ketika berada dalam Bash sebenarnya.
+
+B. Filesystem
+
+echo "===== FILESYSTEM TEST =====" mkdir -p "$HOME/JCodeTest/folder1/folder2" touch "$HOME/JCodeTest/test.txt" echo "JCODE TEST" > "$HOME/JCodeTest/test.txt" cat "$HOME/JCodeTest/test.txt" echo "BARIS KEDUA" >> "$HOME/JCodeTest/test.txt" cat "$HOME/JCodeTest/test.txt" ls -la "$HOME/JCodeTest" test -d "$PREFIX/bin" && echo "PREFIX OK" printf "DEV NULL TEST\n" > /dev/null echo "FILESYSTEM TEST SELESAI" 
+
+C. Bash Advanced Test
+
+echo "===== BASH ADVANCED =====" export JCODE_TEST="BERHASIL" echo "$JCODE_TEST" for d in bin etc include lib libexec opt share tmp var; do echo "$d" done if [ -d "$PREFIX/bin" ]; then echo "PREFIX VALID" else echo "PREFIX ERROR" fi echo "HASIL: $(whoami)" printf "apel\njeruk\nmangga\n" | grep jeruk echo "REDIRECTION" > "$HOME/JCodeTest/output.txt" cat "$HOME/JCodeTest/output.txt" 
+
+D. Git CLI dan Custom Folder
+
+echo "===== GIT TEST =====" git --version git config --global --list mkdir -p "$HOME/JCodeTest/Git Test" git init "$HOME/JCodeTest/Git Test" git -C "$HOME/JCodeTest/Git Test" status echo "JCODE GIT TEST" > "$HOME/JCodeTest/Git Test/README.md" git -C "$HOME/JCodeTest/Git Test" add . git -C "$HOME/JCodeTest/Git Test" status git -C "$HOME/JCodeTest/Git Test" config user.name "JCode Test" git -C "$HOME/JCodeTest/Git Test" config user.email "test@jcode.local" git -C "$HOME/JCodeTest/Git Test" commit -m "JCode test commit" git -C "$HOME/JCodeTest/Git Test" log --oneline 
+
+Pastikan tidak ada path yang berubah atau repository terbentuk di lokasi yang salah.
+
+E. Package Manager
+
+echo "===== PACKAGE TEST =====" pkg update pkg list-installed apt --version dpkg --version pkg search curl 
+
+Pastikan update benar-benar mengakses repository dan memperbarui database paket.
+
+F. Custom Clone
+
+Uji melalui menu Manage Project:
+
+Clone repository menggunakan lokasi default.
+
+Clone repository menggunakan Custom.
+
+Pastikan .git tersedia.
+
+Pastikan remote origin benar.
+
+Pastikan git status berhasil.
+
+Edit file melalui Editor.
+
+Pastikan Git mendeteksi perubahan.
+
+Commit melalui Terminal.
+
+Periksa perubahan melalui Git Integration.
+
+Uji push dan pull jika autentikasi remote tersedia.
+
+G. Storage
+
+Uji operasi baca dan tulis setelah izin diberikan.
+
+echo "===== STORAGE TEST =====" ls -la /sdcard ls -la "/storage/emulated/0/Jcode" mkdir -p "/storage/emulated/0/Jcode/JCodeTest" echo "JCODE STORAGE TEST" > "/storage/emulated/0/Jcode/JCodeTest/test.txt" cat "/storage/emulated/0/Jcode/JCodeTest/test.txt" 
+
+Jalankan pengujian sesuai cakupan izin yang sebenarnya.
+
+H. Persistensi terminal
+
+Uji:
+
+Set environment variable.
+
+Buat file.
+
+Minimize terminal.
+
+Buka kembali.
+
+Periksa environment variable.
+
+Periksa PWD.
+
+Pastikan proses yang sebelumnya berjalan masih hidup.
+
+Buka terminal bawah dan pastikan terminal atas disembunyikan.
+
+Buka kembali terminal atas.
+
+Uji Close untuk memastikan proses sesi benar-benar dihentikan.
+
+12b. tambahan
+ Jika ingin menggunakan ekosistem Termux, proyek termux-packages menyediakan sistem pembangunan paket. Namun, paket untuk identitas aplikasi com.termux tidak bisa begitu saja dianggap cocok dengan JCode. Untuk menggunakan identitas paket khusus, perlu konfigurasi dan distribusi yang sesuai. 
+Strategi yang perlu ditentukan:
+Sumber kode dan lisensi setiap binary harus jelas.
+Paket harus dikompilasi atau disediakan untuk Android/Bionic dan arsitektur perangkat.
+Bootstrap awal harus sesuai dengan identitas com.jcode.editor.
+Jika ingin pembaruan APT, perlu repositori yang sesuai, metadata paket, dan verifikasi tanda tangan GPG.
+Jangan mengklaim paket berhasil dipasang hanya karena perintah pkg install memberikan pesan sukses.
+Tidak harus langsung membangun seluruh repositori Termux dari nol. Bisa dimulai dengan bootstrap yang valid, kemudian dilanjutkan ke repositori paket JCode.
+
+13. STANDAR IMPLEMENTASI
+
+Sebelum mengubah kode:
+
+Audit seluruh arsitektur Integrated Terminal.
+
+Cari sumber command parser dan command execution engine.
+
+Identifikasi seluruh wrapper executable.
+
+Cari mekanisme pengelolaan HOME dan PREFIX.
+
+Periksa bagaimana Git UI dan Git CLI bekerja.
+
+Periksa implementasi SAF.
+
+Periksa bagaimana Manage Project menentukan root proyek.
+
+Setelah itu lakukan perbaikan bertahap.
+
+Ketentuan:
+
+Jangan membangun ulang seluruh aplikasi jika tidak diperlukan.
+
+Jangan menghapus fitur yang sudah berfungsi.
+
+Jangan mengganggu Code Editor.
+
+Jangan merusak LSP dan autocomplete.
+
+Jangan mengubah GitHub Actions tanpa kebutuhan.
+
+Jangan menghapus konfigurasi pengguna.
+
+Backup HOME, PREFIX, dan konfigurasi penting sebelum migrasi.
+
+Gunakan implementasi native yang sesuai dengan Android/Bionic.
+
+Hindari menjalankan proses berat pada UI thread.
+
+Tangani error dan exit code secara benar.
+
+Jangan membuat status sukses palsu.
+
+Jangan mengklaim kompatibilitas Termux penuh jika hanya sebagian fitur yang tersedia.
+
+Jika suatu komponen belum bisa diimplementasikan, jelaskan keterbatasannya dan jangan membuat simulasi sebagai pengganti.
+
+
+14. LAPORAN HASIL
+
+Setelah seluruh pekerjaan selesai, berikan laporan yang menjelaskan:
+
+Penyebab masalah awal.
+
+Arsitektur yang digunakan setelah perbaikan.
+
+Executable asli yang berhasil disediakan.
+
+Perubahan command execution engine.
+
+Perubahan filesystem dan environment.
+
+Perbaikan package manager.
+
+Perbaikan Git dan Custom Clone.
+
+Perbaikan Android permission dan SAF.
+
+Perubahan tampilan terminal.
+
+Hasil pengujian aktual.
+
+Fitur yang masih belum tersedia.
+
+Sertakan daftar file dan komponen source code yang dimodifikasi.
+
+Bedakan secara tegas antara fitur yang telah berhasil diuji, fitur yang baru diimplementasikan tetapi belum diuji, dan fitur yang belum tersedia.
+
+
+
+TARGET AKHIR JCODE
+
+Jadikan Integrated Terminal JCode sebagai terminal Android yang memiliki pengalaman dan kemampuan mendekati Termux.
+
+Target arsitektur:
+
+Native Android/Bionic.
+
+Bash asli.
+
+PTY interaktif.
+
+Filesystem seperti Termux.
+
+HOME dan PREFIX berada di direktori privat JCode.
+
+Native Git CLI.
+
+Package manager berbasis APT/DPKG/pkg.
+
+Repository paket yang kompatibel dengan JCode.
+
+Storage setup seperti Termux.
+
+Git terintegrasi dengan Manage Project.
+
+Custom Clone menghasilkan repository Git sebenarnya.
+
+Terminal atas dan bawah berfungsi tanpa saling bertabrakan.
+
+Jangan mengubah konsep ini menjadi terminal simulasi, command interpreter buatan, atau Linux PRoot.
+
+Prioritaskan kestabilan dan fungsi nyata terlebih dahulu. JCode harus memiliki fondasi terminal yang benar sebelum menambahkan fitur terminal lanjutan.
+
+Pertahankan identitas, desain, dan fitur utama JCode sebagai code editor Android.

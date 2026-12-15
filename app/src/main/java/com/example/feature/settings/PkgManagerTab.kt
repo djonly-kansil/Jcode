@@ -58,7 +58,7 @@ import com.example.ui.theme.LocalJCodeColors
 fun PkgManagerTabContent(
     snapshot: PkgDatabaseSnapshot,
     isIndonesian: Boolean,
-    onPkgUpdate: () -> Unit,
+    onPkgUpdate: (String?) -> Unit,
     onPkgUpgrade: () -> Unit,
     onPkgInstall: (String) -> Unit,
     onPkgUninstall: (String) -> Unit,
@@ -68,6 +68,9 @@ fun PkgManagerTabContent(
     val semanticColors = LocalJCodeColors.current
     var searchQuery by remember { mutableStateOf("") }
     var onlyInstalled by remember { mutableStateOf(false) }
+    var customRepoUrl by remember(snapshot.repositories) {
+        mutableStateOf(snapshot.repositories.firstOrNull()?.url ?: "https://jcode.editor/apt/jcode-bionic")
+    }
 
     val filtered = remember(snapshot.packages, searchQuery, onlyInstalled) {
         val needle = searchQuery.trim().lowercase()
@@ -119,6 +122,15 @@ fun PkgManagerTabContent(
                             modifier = Modifier.padding(8.dp)
                         )
                     }
+                    OutlinedTextField(
+                        value = customRepoUrl,
+                        onValueChange = { customRepoUrl = it },
+                        label = {
+                            Text(if (isIndonesian) "URL Repositori APT JCode Bionic" else "JCode Bionic APT Repository URL")
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("pkg_repo_url_input")
+                    )
                     if (snapshot.lastSyncMessage.isNotBlank()) {
                         Text(
                             text = snapshot.lastSyncMessage,
@@ -131,7 +143,7 @@ fun PkgManagerTabContent(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Button(
-                            onClick = onPkgUpdate,
+                            onClick = { onPkgUpdate(customRepoUrl.trim().takeIf { it.isNotBlank() }) },
                             modifier = Modifier.testTag("pkg_update_btn")
                         ) {
                             Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))

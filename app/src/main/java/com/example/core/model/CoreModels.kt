@@ -20,7 +20,8 @@ enum class WorkspaceStorageMode {
 enum class CloneDestinationMode {
     INTERNAL,
     EXTERNAL_APP_DATA,
-    EXTERNAL_SAF
+    EXTERNAL_SAF,
+    CUSTOM_PATH
 }
 
 @Serializable

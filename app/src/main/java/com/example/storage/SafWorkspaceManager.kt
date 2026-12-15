@@ -182,10 +182,24 @@ class SafWorkspaceManager(private val context: Context) {
         return DocumentFile.fromTreeUri(context, treeUri)?.name
     }
 
+    suspend fun isSafDestinationNonEmpty(
+        targetTreeUri: Uri,
+        subfolderName: String? = null
+    ): Boolean = withContext(Dispatchers.IO) {
+        val rootDoc = DocumentFile.fromTreeUri(context, targetTreeUri) ?: return@withContext false
+        val target = if (!subfolderName.isNullOrBlank()) {
+            rootDoc.findFile(subfolderName) ?: return@withContext false
+        } else {
+            rootDoc
+        }
+        target.isDirectory && target.listFiles().isNotEmpty()
+    }
+
     suspend fun exportInternalDirToSafTree(
         sourceDir: File,
         targetTreeUri: Uri,
         subfolderName: String? = null,
+        overwriteNonEmpty: Boolean = false,
         onProgress: (String) -> Unit = {}
     ): Result<Uri> = withContext(Dispatchers.IO) {
         runCatching {
@@ -194,17 +208,32 @@ class SafWorkspaceManager(private val context: Context) {
             val destRoot = if (!subfolderName.isNullOrBlank()) {
                 val existingSub = rootDoc.findFile(subfolderName)
                 if (existingSub != null) {
-                    require(existingSub.isDirectory && existingSub.listFiles().isEmpty()) {
-                        "Destination folder '$subfolderName' in external storage already exists and is not empty."
+                    if (overwriteNonEmpty) {
+                        if (existingSub.isDirectory) {
+                            existingSub.listFiles().forEach { it.delete() }
+                            existingSub
+                        } else {
+                            existingSub.delete()
+                            rootDoc.createDirectory(subfolderName)
+                                ?: error("Unable to create '$subfolderName' inside external folder.")
+                        }
+                    } else {
+                        require(existingSub.isDirectory && existingSub.listFiles().isEmpty()) {
+                            "Destination folder '$subfolderName' in external storage already exists and is not empty."
+                        }
+                        existingSub
                     }
-                    existingSub
                 } else {
                     rootDoc.createDirectory(subfolderName)
                         ?: error("Unable to create '$subfolderName' inside external folder.")
                 }
             } else {
-                require(rootDoc.listFiles().isEmpty()) {
-                    "Selected external folder '${rootDoc.name}' is not empty. Enable subfolder creation or choose an empty folder."
+                if (overwriteNonEmpty) {
+                    rootDoc.listFiles().forEach { it.delete() }
+                } else {
+                    require(rootDoc.listFiles().isEmpty()) {
+                        "Selected external folder '${rootDoc.name}' is not empty. Enable subfolder creation or choose an empty folder."
+                    }
                 }
                 rootDoc
             }

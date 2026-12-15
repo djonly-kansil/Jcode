@@ -38,20 +38,26 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `native command engine runs file git and 5 level commands`() = runTest {
+    fun `native command engine runs POSIX utilities and returns 127 when native binaries absent`() = runTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val container = AppContainer(context)
         val project = container.internalWorkspaceManager.ensureStarterProject()
         val root = File(project.rootPathOrUri)
 
         val helpOut = container.commandEngine.execute("help", root, root, "Dev", "dev@jcode.local")
-        assertTrue(helpOut.stdout.contains("Basic Terminal"))
+        assertTrue(helpOut.stdout.contains("JCode"))
 
-        val initOut = container.commandEngine.execute("git init", root, root, "Dev", "dev@jcode.local")
-        assertTrue(initOut.gitModified)
+        // JGitEngine handles IDE Git operations directly; CLI `git` requires native Bionic binary in $PREFIX/bin
+        container.jgitEngine.init(root, "main").getOrThrow()
+        assertEquals("main", container.jgitEngine.getStatus(root).currentBranch)
 
-        val statusOut = container.commandEngine.execute("git status", root, root, "Dev", "dev@jcode.local")
-        assertTrue(statusOut.stdout.contains("On branch"))
+        val unInstalledGitOut = container.commandEngine.execute("git status", root, root, "Dev", "dev@jcode.local")
+        assertEquals(127, unInstalledGitOut.exitCode)
+        assertTrue(unInstalledGitOut.stderr.contains("not found", ignoreCase = true) || unInstalledGitOut.stderr.contains("not installed", ignoreCase = true))
+
+        val pkgListOut = container.commandEngine.execute("pkg list-installed", root, root, "Dev", "dev@jcode.local")
+        assertEquals(0, pkgListOut.exitCode)
+        assertTrue(pkgListOut.stdout.contains("no packages installed"))
 
         // Unbundled binaries without a real executable on $PATH must fail honestly with exit code 127
         val missingCmdOut = container.commandEngine.executeWithLevel("jcode_unbundled_tool -v", root, root, "Dev", "dev@jcode.local", activeLevel = 2)
@@ -65,7 +71,7 @@ class ExampleRobolectricTest {
         assertEquals(127, clangOut.exitCode)
 
         val prootOut = container.commandEngine.executeWithLevel("proot", root, root, "Dev", "dev@jcode.local", activeLevel = 5)
-        assertTrue(prootOut.stdout.contains("PRoot"))
+        assertEquals(127, prootOut.exitCode)
     }
 
     @Test
@@ -119,7 +125,7 @@ class ExampleRobolectricTest {
                 "Developer Terminal",
                 "Programming Environment",
                 "Professional Development",
-                "Full Linux Environment"
+                "Full Bionic Environment"
             ),
             TerminalLevel.entries.map { it.displayName }
         )

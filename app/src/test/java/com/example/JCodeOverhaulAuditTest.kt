@@ -9,7 +9,10 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
 import com.example.core.common.AppContainer
@@ -18,6 +21,7 @@ import com.example.core.common.stringsFor
 import com.example.core.model.CloneDestinationMode
 import com.example.core.model.ProjectWorkspace
 import com.example.core.model.SystemTerminalWindowMode
+import com.example.core.model.TerminalLineKind
 import com.example.feature.accounts.AccountsAndReposViewModel
 import com.example.feature.workspace.IdeWorkspaceScreen
 import com.example.feature.workspace.IdeWorkspaceViewModel
@@ -27,6 +31,7 @@ import kotlinx.coroutines.test.runTest
 import org.eclipse.jgit.api.Git
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -125,9 +130,26 @@ class JCodeOverhaulAuditTest {
         assertTrue(controlOut.stdout, controlOut.stdout.contains("3"))
         assertTrue(controlOut.stdout, controlOut.stdout.contains("STATUS=1"))
 
-        // Package manager, git, and honest unbundled binaries
-        val pkgUpdate = runSystem("pkg update")
-        assertEquals(pkgUpdate.stderr, 0, pkgUpdate.exitCode)
+        // Un-installed native binaries (git, php, proot) must return exit code 127 cleanly
+        val unInstalledGit = runSystem("git --version")
+        assertEquals(127, unInstalledGit.exitCode)
+
+        val pkgListEmpty = runSystem("pkg list-installed")
+        assertEquals(0, pkgListEmpty.exitCode)
+        assertTrue(pkgListEmpty.stdout.contains("no packages installed"))
+
+        // Installing a real .deb into $PREFIX via dpkg -i puts real executable in $PREFIX/bin
+        val gitDeb = TestDebBuilder.buildDeb(
+            packageName = "git",
+            version = "2.47.1",
+            description = "Distributed version control",
+            files = mapOf("bin/git" to "#!/bin/sh\necho \"git version 2.47.1\"\n".toByteArray()),
+            executablePaths = setOf("bin/git")
+        )
+        File(homeDir, "git_audit.deb").writeBytes(gitDeb.bytes)
+        val dpkgInstall = runSystem("dpkg -i ~/git_audit.deb")
+        assertEquals(dpkgInstall.stderr, 0, dpkgInstall.exitCode)
+
         val pkgList = runSystem("pkg list-installed")
         assertTrue(pkgList.stdout.contains("git/"))
 
@@ -184,12 +206,17 @@ class JCodeOverhaulAuditTest {
         assertTrue(keepFile.exists())
         assertEquals("do-not-delete", keepFile.readText())
 
-        // Clone into a custom internal subdir via AccountsAndReposViewModel
-        val accountsVm = AccountsAndReposViewModel(container)
+        val viewModelStore = ViewModelStore()
+        try {
+        // Clone with space-preserving folder name into custom internal subdir via AccountsAndReposViewModel
+        val accountsVm = ViewModelProvider(
+            viewModelStore,
+            AccountsAndReposViewModel.Factory(container)
+        )[AccountsAndReposViewModel::class.java]
         var clonedWorkspace: ProjectWorkspace? = null
         accountsVm.cloneRepository(
             remoteUrl = remoteBare.toURI().toString(),
-            folderName = "audit-cloned-app",
+            folderName = "audit cloned app",
             accountId = null,
             destinationMode = CloneDestinationMode.INTERNAL,
             customSubdir = "custom_team/clients",
@@ -207,6 +234,7 @@ class JCodeOverhaulAuditTest {
             "Clone failed: ${accountsVm.uiState.value.errorMessage}"
         }
         val clonedDir = File(ws.rootPathOrUri)
+        assertEquals("audit cloned app", clonedDir.name)
         assertTrue(File(clonedDir, ".git").isDirectory)
         assertTrue(File(clonedDir, "README.md").exists())
         val gitStatus = container.jgitEngine.getStatus(clonedDir)
@@ -215,8 +243,70 @@ class JCodeOverhaulAuditTest {
         assertTrue(!gitStatus.remoteUrl.isNullOrBlank())
         assertTrue(container.jgitEngine.getLog(clonedDir).isNotEmpty())
 
+        // Pre-clone overwrite guard: targeting an already non-empty folder triggers pendingOverwriteConfirm without deleting user files
+        var overwrittenWs: ProjectWorkspace? = null
+        accountsVm.cloneRepository(
+            remoteUrl = remoteBare.toURI().toString(),
+            folderName = "audit cloned app",
+            accountId = null,
+            destinationMode = CloneDestinationMode.INTERNAL,
+            customSubdir = "custom_team/clients",
+            allowLocalFileUrl = true
+        ) { wsOverwritten ->
+            overwrittenWs = wsOverwritten
+        }
+        val confirmDeadline = System.currentTimeMillis() + 4000L
+        while (accountsVm.uiState.value.pendingOverwriteConfirm == null && System.currentTimeMillis() < confirmDeadline) {
+            ShadowLooper.idleMainLooper()
+            Thread.sleep(25)
+        }
+        assertNotNull(accountsVm.uiState.value.pendingOverwriteConfirm)
+        assertTrue(File(clonedDir, "README.md").exists())
+        accountsVm.dismissOverwriteClone()
+        assertEquals(null, accountsVm.uiState.value.pendingOverwriteConfirm)
+
+        // CUSTOM_PATH to /sdcard/... without MANAGE_EXTERNAL_STORAGE fails honestly with All Files Access error
+        accountsVm.cloneRepository(
+            remoteUrl = remoteBare.toURI().toString(),
+            folderName = "sd clone",
+            accountId = null,
+            destinationMode = CloneDestinationMode.CUSTOM_PATH,
+            customDirectPath = "/sdcard/Projects",
+            allowLocalFileUrl = true
+        ) {}
+        val errDeadline = System.currentTimeMillis() + 4000L
+        while (accountsVm.uiState.value.errorMessage == null && System.currentTimeMillis() < errDeadline) {
+            ShadowLooper.idleMainLooper()
+            Thread.sleep(25)
+        }
+        assertTrue(
+            "Expected All Files Access denial, got '${accountsVm.uiState.value.errorMessage}'",
+            accountsVm.uiState.value.errorMessage.orEmpty().contains("All Files Access", ignoreCase = true)
+        )
+
+        // CUSTOM_PATH to ~/direct_custom_repos succeeds and persists git repo
+        var homeCustomWs: ProjectWorkspace? = null
+        accountsVm.cloneRepository(
+            remoteUrl = remoteBare.toURI().toString(),
+            folderName = "home custom repo",
+            accountId = null,
+            destinationMode = CloneDestinationMode.CUSTOM_PATH,
+            customDirectPath = "~/direct_custom_repos",
+            allowLocalFileUrl = true
+        ) { homeCustomWs = it }
+        val homeDeadline = System.currentTimeMillis() + 6000L
+        while (homeCustomWs == null && System.currentTimeMillis() < homeDeadline) {
+            ShadowLooper.idleMainLooper()
+            Thread.sleep(25)
+        }
+        assertNotNull("Expected ~/direct_custom_repos clone to succeed: ${accountsVm.uiState.value.errorMessage}", homeCustomWs)
+        assertTrue(File(homeCustomWs!!.rootPathOrUri, ".git").isDirectory)
+
         // Reload fresh IdeWorkspaceViewModel -> custom cloned repo must still appear in project list
-        val reloadedVm = IdeWorkspaceViewModel(container)
+        val reloadedVm = ViewModelProvider(
+            viewModelStore,
+            IdeWorkspaceViewModel.Factory(container)
+        )[IdeWorkspaceViewModel::class.java]
         val listDeadline = System.currentTimeMillis() + 6000L
         while (reloadedVm.uiState.value.projects.none { it.rootPathOrUri == clonedDir.absolutePath } &&
             System.currentTimeMillis() < listDeadline
@@ -234,13 +324,21 @@ class JCodeOverhaulAuditTest {
         container.jgitEngine.stageAll(clonedDir).getOrThrow()
         container.jgitEngine.commit(clonedDir, "Add notes", "Audit", "audit@jcode.editor").getOrThrow()
         assertEquals(2, container.jgitEngine.getLog(clonedDir).size)
+        } finally {
+            viewModelStore.clear()
+        }
     }
 
     @Test
     fun `top and bottom terminals enforce coordination fullscreen default minimize indicator and inline buffer`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val container = AppContainer(context)
-        val vm = IdeWorkspaceViewModel(container)
+        val viewModelStore = ViewModelStore()
+        val vm = ViewModelProvider(
+            viewModelStore,
+            IdeWorkspaceViewModel.Factory(container)
+        )[IdeWorkspaceViewModel::class.java]
+        try {
 
         composeRule.setContent {
             val uiState by vm.uiState.collectAsStateWithLifecycle()
@@ -299,6 +397,7 @@ class JCodeOverhaulAuditTest {
                         onUpdateBottomPanelHeight = vm::updateBottomPanelHeight,
                         onRunTerminalCommand = vm::executeTerminalCommand,
                         onInterruptTerminal = vm::interruptTerminal,
+                        onSendEofTerminal = vm::sendProjectTerminalEof,
                         onTabCompleteTerminal = vm::completeTerminalTab,
                         onToggleTerminalLineSelection = vm::toggleTerminalLineSelection,
                         onSelectAllTerminalLines = vm::selectAllTerminalLines,
@@ -311,6 +410,7 @@ class JCodeOverhaulAuditTest {
                         onToggleSystemTerminalWindowMode = vm::toggleSystemTerminalWindowMode,
                         onRunSystemTerminalCommand = vm::executeSystemTerminalCommand,
                         onInterruptSystemTerminal = vm::interruptSystemTerminal,
+                        onSendEofSystemTerminal = vm::sendSystemTerminalEof,
                         onTabCompleteSystemTerminal = vm::completeSystemTerminalTab,
                         onShowSystemTabSuggestions = vm::showSystemTabSuggestions,
                         onRequestSharedStorageSaf = vm::requestTermuxSharedStorageSaf,
@@ -340,27 +440,32 @@ class JCodeOverhaulAuditTest {
             vm.uiState.value.activeProject != null
         }
 
-        // 1. Tap Top Terminal button -> opens directly in FULLSCREEN
+        // 1. Tap Top Terminal button -> opens directly in FULLSCREEN in active project's CWD
         composeRule.onNodeWithTag("toggle_terminal_btn").performClick()
         composeRule.waitUntil(timeoutMillis = 4000) {
             ShadowLooper.idleMainLooper()
             vm.uiState.value.isSystemTerminalOpen
         }
         assertEquals(SystemTerminalWindowMode.FULLSCREEN, vm.uiState.value.systemTerminalWindowMode)
+        val expectedProjPath = File(vm.uiState.value.activeProject!!.rootPathOrUri).canonicalPath
+        assertEquals(expectedProjPath, File(vm.uiState.value.systemTerminalCwdPath).canonicalPath)
         composeRule.onNodeWithTag("system_termux_overlay").assertIsDisplayed()
         composeRule.onNodeWithTag("termux_minimize_btn").assertIsDisplayed()
         composeRule.onNodeWithTag("termux_close_btn").assertIsDisplayed()
+        composeRule.onNodeWithTag("termux_ctrl_d_btn").performScrollTo().assertIsDisplayed()
 
-        // Run command inside Top Terminal so session has output
+        // Run command & cd inside Top Terminal so session has output and updated CWD
         composeRule.onNodeWithTag("termux_inline_input").performClick()
-        composeRule.onNodeWithTag("termux_inline_input").performTextInput("echo SESSION_ALIVE_123")
+        composeRule.onNodeWithTag("termux_inline_input").performTextInput("cd \$HOME && echo SESSION_ALIVE_123")
         composeRule.onNodeWithTag("termux_inline_input").performImeAction()
         composeRule.waitUntil(timeoutMillis = 6000) {
             ShadowLooper.idleMainLooper()
-            vm.uiState.value.systemTerminalLines.any { it.text.contains("SESSION_ALIVE_123") && !it.text.startsWith("~") }
+            vm.uiState.value.systemTerminalLines.any {
+                it.kind == TerminalLineKind.STDOUT && it.text == "SESSION_ALIVE_123"
+            }
         }
 
-        // 2. Tap Minimize -> overlay hides, TERMINAL ON indicator appears, session output preserved
+        // 2. Tap Minimize -> overlay hides, TERMINAL ON indicator appears, session output & CWD preserved
         composeRule.onNodeWithTag("termux_minimize_btn").performClick()
         composeRule.waitUntil(timeoutMillis = 4000) {
             ShadowLooper.idleMainLooper()
@@ -370,16 +475,17 @@ class JCodeOverhaulAuditTest {
         composeRule.onNodeWithTag("terminal_on_indicator").assertIsDisplayed()
         composeRule.onNodeWithText("TERMINAL ON").assertIsDisplayed()
 
-        // 3. Tap TERMINAL ON indicator -> restores Top Terminal with session output intact
+        // 3. Tap TERMINAL ON indicator -> restores Top Terminal with session output & $HOME CWD intact
         composeRule.onNodeWithTag("terminal_on_indicator").performClick()
         composeRule.waitUntil(timeoutMillis = 4000) {
             ShadowLooper.idleMainLooper()
             vm.uiState.value.isSystemTerminalOpen
         }
         composeRule.onNodeWithTag("system_termux_overlay").assertIsDisplayed()
-        assertTrue(vm.uiState.value.systemTerminalLines.any { it.text.contains("SESSION_ALIVE_123") })
+        assertEquals(container.termuxHomeDir.canonicalPath, File(vm.uiState.value.systemTerminalCwdPath).canonicalPath)
+        assertTrue(vm.uiState.value.systemTerminalLines.any { it.kind == TerminalLineKind.STDOUT && it.text == "SESSION_ALIVE_123" })
 
-        // 4. Minimize and open Bottom Terminal -> old OutlinedTextField & Send button MUST NOT EXIST; inline buffer prompt MUST work
+        // 4. Minimize and open Bottom Terminal -> old OutlinedTextField & Send button MUST NOT EXIST; inline buffer + CTRL+D work
         composeRule.onNodeWithTag("termux_minimize_btn").performClick()
         composeRule.onNodeWithTag("bottom_status_terminal_btn").performClick()
         composeRule.waitUntil(timeoutMillis = 4000) {
@@ -389,6 +495,7 @@ class JCodeOverhaulAuditTest {
         composeRule.onNodeWithTag("terminal_command_input").assertDoesNotExist()
         composeRule.onNodeWithTag("terminal_send_btn").assertDoesNotExist()
         composeRule.onNodeWithTag("bottom_terminal_inline_input").assertIsDisplayed()
+        composeRule.onNodeWithTag("bottom_term_ctrl_d_btn").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("terminal_on_indicator").assertIsDisplayed()
 
         composeRule.onNodeWithTag("bottom_terminal_inline_input").performClick()
@@ -396,7 +503,7 @@ class JCodeOverhaulAuditTest {
         composeRule.onNodeWithTag("bottom_terminal_inline_input").performImeAction()
         composeRule.waitUntil(timeoutMillis = 6000) {
             ShadowLooper.idleMainLooper()
-            vm.uiState.value.terminalLines.any { it.text == "BOTTOM_INLINE_OK" }
+            vm.uiState.value.terminalLines.any { it.kind == TerminalLineKind.STDOUT && it.text == "BOTTOM_INLINE_OK" }
         }
 
         // 5. Mutual exclusion: opening Top Terminal hides Bottom Panel automatically
@@ -411,8 +518,11 @@ class JCodeOverhaulAuditTest {
         composeRule.onNodeWithTag("termux_close_btn").performClick()
         composeRule.waitUntil(timeoutMillis = 4000) {
             ShadowLooper.idleMainLooper()
-            !vm.uiState.value.isSystemTerminalOpen && !vm.uiState.value.isSystemTerminalMinimized
+            !vm.uiState.value.isSystemTerminalOpen && !vm.uiState.value.isSystemTerminalMinimized && !vm.uiState.value.hasActiveSystemTerminalSession
         }
         composeRule.onNodeWithTag("terminal_on_indicator").assertDoesNotExist()
+        } finally {
+            viewModelStore.clear()
+        }
     }
 }

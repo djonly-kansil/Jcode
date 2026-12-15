@@ -1,5 +1,8 @@
 package com.example.feature.settings
 
+import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -26,6 +29,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
@@ -55,6 +59,12 @@ import kotlin.math.roundToInt
 fun SettingsScreen(
     settings: IdeSettings,
     activeProject: ProjectWorkspace?,
+    allFilesAccessGranted: Boolean = false,
+    linkedSafCount: Int = 0,
+    storageSymlinksCount: Int = 0,
+    allFilesAccessIntent: Intent? = null,
+    onRefreshStorageAccess: () -> Unit = {},
+    onLinkSafFolder: () -> Unit = {},
     onUpdateSettings: ((IdeSettings) -> IdeSettings) -> Unit,
     onOpenWorkspacePicker: () -> Unit,
     onNavigateAccounts: () -> Unit,
@@ -68,6 +78,12 @@ fun SettingsScreen(
     var gitEmail by remember(settings.gitUserEmail) { mutableStateOf(settings.gitUserEmail) }
     var workspaceSubdir by remember(settings.defaultWorkspaceSubdir) { mutableStateOf(settings.defaultWorkspaceSubdir) }
     var oauthClientId by remember(settings.githubOAuthClientId) { mutableStateOf(settings.githubOAuthClientId) }
+
+    val allFilesAccessLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        onRefreshStorageAccess()
+    }
 
     val workspaceModeLabel = when (activeProject?.storageMode ?: settings.workspaceStorageMode) {
         WorkspaceStorageMode.INTERNAL -> strings.workspaceInternalLabel
@@ -166,6 +182,54 @@ fun SettingsScreen(
                         Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(strings.chooseWorkspaceBtn)
+                    }
+                }
+            }
+
+            // Shared Storage & Permissions (MANAGE_EXTERNAL_STORAGE + SAF fallback)
+            item {
+                SettingsGroupCard(strings.storageAccessSection) {
+                    Text(
+                        text = strings.allFilesAccessTitle,
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    Text(
+                        text = if (allFilesAccessGranted) {
+                            strings.allFilesAccessGrantedDesc
+                        } else {
+                            strings.allFilesAccessMissingDesc
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (allFilesAccessGranted) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.error
+                        }
+                    )
+                    Text(
+                        text = "~/storage/* symlinks: $storageSymlinksCount/6 · ${strings.linkedSafRootsLabel}: $linkedSafCount",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = JetBrainsMono,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (allFilesAccessIntent != null && !allFilesAccessGranted) {
+                            Button(
+                                onClick = { allFilesAccessLauncher.launch(allFilesAccessIntent) },
+                                modifier = Modifier.weight(1f).testTag("settings_grant_all_files_btn")
+                            ) {
+                                Text(strings.grantAllFilesAccessBtn)
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onLinkSafFolder,
+                            modifier = Modifier.weight(1f).testTag("settings_link_saf_btn")
+                        ) {
+                            Text(strings.linkSafFolderBtn)
+                        }
                     }
                 }
             }

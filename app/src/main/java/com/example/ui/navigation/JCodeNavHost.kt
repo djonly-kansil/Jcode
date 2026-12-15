@@ -127,10 +127,23 @@ fun JCodeRootApp(container: AppContainer) {
         }
     }
 
+    val allFilesAccessLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        container.sharedStorageResolver.createHomeStorageSymlinks()
+        workspaceVm.refreshStorageStatus()
+    }
+
     LaunchedEffect(workspaceState.pendingSafStorageSetup) {
         if (workspaceState.pendingSafStorageSetup) {
             workspaceVm.consumePendingSafStorageSetup()
-            termuxStorageSafLauncher.launch(null)
+            if (!container.sharedStorageResolver.hasAllFilesAccessPermission() &&
+                android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R
+            ) {
+                allFilesAccessLauncher.launch(container.sharedStorageResolver.buildAllFilesAccessIntent())
+            } else {
+                termuxStorageSafLauncher.launch(null)
+            }
         }
     }
 
@@ -198,6 +211,7 @@ fun JCodeRootApp(container: AppContainer) {
                         onUpdateBottomPanelHeight = workspaceVm::updateBottomPanelHeight,
                         onRunTerminalCommand = workspaceVm::executeTerminalCommand,
                         onInterruptTerminal = workspaceVm::interruptTerminal,
+                        onSendEofTerminal = workspaceVm::sendProjectTerminalEof,
                         onTabCompleteTerminal = workspaceVm::completeTerminalTab,
                         onToggleTerminalLineSelection = workspaceVm::toggleTerminalLineSelection,
                         onSelectAllTerminalLines = workspaceVm::selectAllTerminalLines,
@@ -218,6 +232,7 @@ fun JCodeRootApp(container: AppContainer) {
                         onToggleSystemTerminalWindowMode = workspaceVm::toggleSystemTerminalWindowMode,
                         onRunSystemTerminalCommand = workspaceVm::executeSystemTerminalCommand,
                         onInterruptSystemTerminal = workspaceVm::interruptSystemTerminal,
+                        onSendEofSystemTerminal = workspaceVm::sendSystemTerminalEof,
                         onTabCompleteSystemTerminal = workspaceVm::completeSystemTerminalTab,
                         onShowSystemTabSuggestions = workspaceVm::showSystemTabSuggestions,
                         onRequestSharedStorageSaf = workspaceVm::requestTermuxSharedStorageSaf,
@@ -500,12 +515,24 @@ fun JCodeRootApp(container: AppContainer) {
 
             composable<CloneRepoRoute> { backStackEntry ->
                 val args = backStackEntry.toRoute<CloneRepoRoute>()
+                val onCloneDone: (com.example.core.model.ProjectWorkspace) -> Unit = { workspace ->
+                    workspaceVm.setSidebarSystemMode(workspace.storageMode)
+                    workspaceVm.refreshProjects()
+                    workspaceVm.switchProject(workspace, openDefaultFile = true)
+                    navController.popBackStack(WorkspaceRoute, inclusive = false)
+                }
                 CloneRepositoryScreen(
                     initialUrl = args.initialUrl,
                     initialAccountId = args.accountId,
                     defaultWorkspaceSubdir = settings.defaultWorkspaceSubdir,
                     initialStorageMode = settings.workspaceStorageMode,
                     externalAppDataAvailable = workspaceVm.isExternalAppDataAvailable(),
+                    hasAllFilesAccess = workspaceState.allFilesAccessGranted,
+                    allFilesAccessIntent = container.sharedStorageResolver.buildAllFilesAccessIntent(),
+                    onRefreshStorageAccess = {
+                        container.sharedStorageResolver.createHomeStorageSymlinks()
+                        workspaceVm.refreshStorageStatus()
+                    },
                     getRootPathPreview = { mode, subdir ->
                         val cleanSub = subdir.trim().ifBlank { settings.defaultWorkspaceSubdir }
                         val storageMode = when (mode) {
@@ -517,23 +544,22 @@ fun JCodeRootApp(container: AppContainer) {
                     accounts = accounts,
                     uiState = accountsUiState,
                     onBack = { navController.popBackStack() },
-                    onClone = { url, folder, accId, destMode, customSubdir, safUri, createSubfolder ->
+                    onClone = { url, folder, accId, destMode, customSubdir, customDirectPath, safUri, createSubfolder ->
                         accountsVm.cloneRepository(
                             remoteUrl = url,
                             folderName = folder,
                             accountId = accId,
                             destinationMode = destMode,
                             customSubdir = customSubdir,
+                            customDirectPath = customDirectPath,
                             safTreeUriString = safUri,
                             createSafSubfolder = createSubfolder,
-                            openSafAfterClone = true
-                        ) { workspace ->
-                            workspaceVm.setSidebarSystemMode(workspace.storageMode)
-                            workspaceVm.refreshProjects()
-                            workspaceVm.switchProject(workspace, openDefaultFile = true)
-                            navController.popBackStack(WorkspaceRoute, inclusive = false)
-                        }
+                            openSafAfterClone = true,
+                            onCloned = onCloneDone
+                        )
                     },
+                    onConfirmOverwriteClone = accountsVm::confirmOverwriteClone,
+                    onDismissOverwriteClone = accountsVm::dismissOverwriteClone,
                     onCancelClone = accountsVm::cancelClone,
                     onOpenAccounts = { navController.navigate(GitAccountsRoute) }
                 )
@@ -560,6 +586,15 @@ fun JCodeRootApp(container: AppContainer) {
                 SettingsScreen(
                     settings = settings,
                     activeProject = workspaceState.activeProject,
+                    allFilesAccessGranted = workspaceState.allFilesAccessGranted,
+                    linkedSafCount = workspaceState.linkedSafRootsCount,
+                    storageSymlinksCount = workspaceState.storageSymlinksCount,
+                    allFilesAccessIntent = container.sharedStorageResolver.buildAllFilesAccessIntent(),
+                    onRefreshStorageAccess = {
+                        container.sharedStorageResolver.createHomeStorageSymlinks()
+                        workspaceVm.refreshStorageStatus()
+                    },
+                    onLinkSafFolder = { termuxStorageSafLauncher.launch(null) },
                     onUpdateSettings = { transform ->
                         scope.launch { container.settingsRepository.updateSettings(transform) }
                     },
@@ -666,8 +701,8 @@ fun JCodeRootApp(container: AppContainer) {
                     onClearStorage = {
                         scope.launch { container.linuxRuntimeManager.clearOptionalRuntimeStorage(linuxState) }
                     },
-                    onPkgUpdate = {
-                        scope.launch { container.pkgManager.updateIndex() }
+                    onPkgUpdate = { repoUrl ->
+                        scope.launch { container.pkgManager.updateIndex(repoUrl) }
                     },
                     onPkgUpgrade = {
                         scope.launch { container.pkgManager.upgradeAll() }

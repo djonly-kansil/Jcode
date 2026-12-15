@@ -186,6 +186,7 @@ fun IdeWorkspaceScreen(
     onUpdateBottomPanelHeight: (Float) -> Unit,
     onRunTerminalCommand: (String) -> Unit,
     onInterruptTerminal: () -> Unit = {},
+    onSendEofTerminal: () -> Unit = {},
     onTabCompleteTerminal: (String) -> TabCompletionResult = { TabCompletionResult(it) },
     onToggleTerminalLineSelection: (String) -> Unit,
     onSelectAllTerminalLines: () -> Unit,
@@ -198,6 +199,7 @@ fun IdeWorkspaceScreen(
     onToggleSystemTerminalWindowMode: () -> Unit,
     onRunSystemTerminalCommand: (String) -> Unit,
     onInterruptSystemTerminal: () -> Unit,
+    onSendEofSystemTerminal: () -> Unit = {},
     onTabCompleteSystemTerminal: (String) -> TabCompletionResult,
     onShowSystemTabSuggestions: (List<String>) -> Unit,
     onRequestSharedStorageSaf: () -> Unit,
@@ -549,6 +551,7 @@ fun IdeWorkspaceScreen(
                             onUpdateHeight = onUpdateBottomPanelHeight,
                             onRunCommand = onRunTerminalCommand,
                             onInterruptTerminal = onInterruptTerminal,
+                            onSendEofTerminal = onSendEofTerminal,
                             onTabCompleteTerminal = onTabCompleteTerminal,
                             onToggleTerminalLineSelection = onToggleTerminalLineSelection,
                             onSelectAllTerminalLines = onSelectAllTerminalLines,
@@ -597,6 +600,7 @@ fun IdeWorkspaceScreen(
             onClose = onCloseSystemTerminal,
             onRunCommand = onRunSystemTerminalCommand,
             onInterrupt = onInterruptSystemTerminal,
+            onSendEof = onSendEofSystemTerminal,
             onTabComplete = onTabCompleteSystemTerminal,
             onShowTabSuggestions = onShowSystemTabSuggestions,
             onRequestSharedStorageSaf = onRequestSharedStorageSaf,
@@ -801,6 +805,7 @@ private fun CollapsibleBottomPanel(
     onUpdateHeight: (Float) -> Unit,
     onRunCommand: (String) -> Unit,
     onInterruptTerminal: () -> Unit,
+    onSendEofTerminal: () -> Unit,
     onTabCompleteTerminal: (String) -> TabCompletionResult,
     onToggleTerminalLineSelection: (String) -> Unit,
     onSelectAllTerminalLines: () -> Unit,
@@ -830,7 +835,7 @@ private fun CollapsibleBottomPanel(
     }
 
     val submitInlineCommand: (String) -> Unit = { rawText ->
-        val cmd = rawText.replace("\r\n", "\n").trimStart('\n').trimEnd('\n', ' ')
+        val cmd = rawText.replace("\r\n", "\n").trimStart('\n').trimEnd('\n')
         if (ctrlArmed && cmd.equals("l", ignoreCase = true)) {
             onRunCommand("clear")
         } else {
@@ -1048,6 +1053,26 @@ private fun CollapsibleBottomPanel(
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                             )
                         }
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            shape = RoundedCornerShape(6.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable {
+                                    ctrlArmed = false
+                                    inputField = TextFieldValue("")
+                                    onSendEofTerminal()
+                                    focusInlineInput()
+                                }
+                                .testTag("bottom_term_ctrl_d_btn")
+                        ) {
+                            Text(
+                                text = "CTRL+D",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = JetBrainsMono,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
                         val quickCmds = listOf(
                             "pwd",
                             "ls",
@@ -1200,6 +1225,10 @@ private fun CollapsibleBottomPanel(
                                                         inputField = TextFieldValue("")
                                                         onInterruptTerminal()
                                                     }
+                                                    'd' -> {
+                                                        inputField = TextFieldValue("")
+                                                        onSendEofTerminal()
+                                                    }
                                                     'l' -> {
                                                         inputField = TextFieldValue("")
                                                         onRunCommand("clear")
@@ -1207,10 +1236,10 @@ private fun CollapsibleBottomPanel(
                                                     else -> inputField = next
                                                 }
                                             } else {
-                                                val addedTrailingNewline = next.text.endsWith('\n') &&
-                                                    next.selection.start == next.text.length &&
-                                                    next.text.length > inputField.text.length
-                                                if (addedTrailingNewline) {
+                                                val isSingleEnter = next.text.length - inputField.text.length == 1 &&
+                                                    next.text.endsWith('\n') &&
+                                                    next.selection.start == next.text.length
+                                                if (isSingleEnter) {
                                                     submitInlineCommand(next.text.dropLast(1))
                                                 } else {
                                                     inputField = next
@@ -1255,6 +1284,12 @@ private fun CollapsibleBottomPanel(
                                                             inputField = TextFieldValue("")
                                                             ctrlArmed = false
                                                             onInterruptTerminal()
+                                                            true
+                                                        }
+                                                        keyEvent.isCtrlPressed && keyEvent.key == Key.D -> {
+                                                            inputField = TextFieldValue("")
+                                                            ctrlArmed = false
+                                                            onSendEofTerminal()
                                                             true
                                                         }
                                                         keyEvent.isCtrlPressed && keyEvent.key == Key.L -> {

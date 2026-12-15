@@ -52,10 +52,11 @@ class NativeCommandEngine(
     private val termuxHomeDir: File? = null,
     private val internalWorkspacesBaseDir: File? = null,
     private val externalAppDataBaseDir: File? = null,
-    private val sharedStorageResolver: AndroidSharedStorageResolver? = null
+    private val sharedStorageResolver: AndroidSharedStorageResolver? = null,
+    private val nativeLibraryDir: File? = null
 ) : TerminalRuntime {
 
-    override val runtimeName: String = "JCode Termux Bash Shell"
+    override val runtimeName: String = "JCode Bionic Shell"
 
     private val unixTools = TermuxUnixTools(
         jgitEngine = jgitEngine,
@@ -64,7 +65,8 @@ class NativeCommandEngine(
         pkgManager = pkgManager,
         lspManager = lspManager,
         linuxRuntimeManager = linuxRuntimeManager,
-        sharedStorage = sharedStorageResolver
+        sharedStorage = sharedStorageResolver,
+        nativeLibraryDir = nativeLibraryDir
     )
 
     private var systemSession: BashShellState? = null
@@ -89,7 +91,8 @@ class NativeCommandEngine(
             scopeMode = TerminalScopeMode.TERMUX_SYSTEM,
             gitAuthorName = gitAuthorName,
             gitAuthorEmail = gitAuthorEmail,
-            pkgManager = pkgManager
+            pkgManager = pkgManager,
+            nativeLibraryDir = nativeLibraryDir
         )
         systemSession = created
         return created
@@ -105,6 +108,9 @@ class NativeCommandEngine(
     fun sendSystemInteractiveInput(line: String): Boolean =
         systemSession?.sendInteractiveInput(line) ?: false
 
+    fun sendSystemInteractiveEof(): Boolean =
+        systemSession?.sendEof() ?: false
+
     fun isSystemSessionRunning(): Boolean =
         systemSession?.isProcessRunning() == true
 
@@ -119,6 +125,9 @@ class NativeCommandEngine(
 
     fun sendProjectInteractiveInput(projectRoot: File, line: String): Boolean =
         projectSessions[projectRoot.canonicalPath]?.sendInteractiveInput(line) ?: false
+
+    fun sendProjectInteractiveEof(projectRoot: File): Boolean =
+        projectSessions[projectRoot.canonicalPath]?.sendEof() ?: false
 
     fun isProjectSessionRunning(projectRoot: File): Boolean =
         projectSessions[projectRoot.canonicalPath]?.isProcessRunning() == true
@@ -187,7 +196,8 @@ class NativeCommandEngine(
                     scopeMode = TerminalScopeMode.PROJECT,
                     gitAuthorName = gitAuthorName,
                     gitAuthorEmail = gitAuthorEmail,
-                    pkgManager = pkgManager
+                    pkgManager = pkgManager,
+                    nativeLibraryDir = nativeLibraryDir
                 )
             }.also { s ->
                 s.updateCwd(currentDir.canonicalPath)
@@ -213,7 +223,9 @@ class NativeCommandEngine(
             },
             canReadPath = { shellSession, rawPath ->
                 val resolvedPath = unixTools.resolvePathString(shellSession, rawPath, execCtx)
-                if (!unixTools.isPathPermitted(resolvedPath, execCtx)) {
+                if (unixTools.isVirtualDevicePath(resolvedPath)) {
+                    true
+                } else if (!unixTools.isPathPermitted(resolvedPath, execCtx)) {
                     false
                 } else if (scopeMode == TerminalScopeMode.TERMUX_SYSTEM && sharedStorageResolver?.isSharedStoragePath(resolvedPath) == true) {
                     sharedStorageResolver.exists(resolvedPath)
@@ -228,8 +240,7 @@ class NativeCommandEngine(
 
         val res = interpreter.executeLine(trimmed, session, recordHist = true)
 
-        // Preserve SAF/virtual displayRootPath mapping for single-root PROJECT `pwd`
-        val finalStdout = if (scopeMode == TerminalScopeMode.PROJECT &&
+        val rawStdout = if (scopeMode == TerminalScopeMode.PROJECT &&
             displayRootPath.isNotBlank() &&
             trimmed == "pwd" &&
             res.exitCode == 0
@@ -239,11 +250,14 @@ class NativeCommandEngine(
             res.stdout
         }
 
+        val normalizedStdout = AnsiTerminalParser.normalize(rawStdout)
+        val normalizedStderr = AnsiTerminalParser.normalize(res.stderr)
+
         TerminalCommandOutput(
-            stdout = TokenRedactor.redact(finalStdout, secrets),
-            stderr = TokenRedactor.redact(res.stderr, secrets),
+            stdout = TokenRedactor.redact(normalizedStdout.text, secrets),
+            stderr = TokenRedactor.redact(normalizedStderr.text, secrets),
             exitCode = res.exitCode,
-            clearScreen = res.clearScreen,
+            clearScreen = res.clearScreen || normalizedStdout.clearRequested,
             exitOverlay = res.exitOverlay,
             requestSafStorageSetup = res.requestSafStorageSetup,
             newWorkingDir = res.newWorkingDir,
@@ -282,6 +296,7 @@ class NativeCommandEngine(
         val roots = mutableListOf(homeDir.canonicalFile, prefixDir.canonicalFile, projectRoot.canonicalFile)
         internalWorkspacesBaseDir?.let { roots += File(it, cleanSub).apply { mkdirs() }.canonicalFile }
         externalAppDataBaseDir?.let { roots += File(it, cleanSub).apply { mkdirs() }.canonicalFile }
+        nativeLibraryDir?.takeIf { it.isDirectory }?.let { roots += it.canonicalFile }
         return roots.distinctBy { it.absolutePath }
     }
 }

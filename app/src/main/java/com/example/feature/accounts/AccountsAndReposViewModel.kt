@@ -25,6 +25,20 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.util.UUID
 
+data class PendingCloneRequest(
+    val targetDisplayPath: String,
+    val remoteUrl: String,
+    val folderName: String,
+    val accountId: String?,
+    val destinationMode: CloneDestinationMode,
+    val customSubdir: String,
+    val customDirectPath: String,
+    val safTreeUriString: String?,
+    val createSafSubfolder: Boolean,
+    val openSafAfterClone: Boolean,
+    val allowLocalFileUrl: Boolean
+)
+
 data class AccountsAndReposUiState(
     val isBusy: Boolean = false,
     val busyMessage: String = "",
@@ -36,6 +50,7 @@ data class AccountsAndReposUiState(
     val workflowsRepoLabel: String = "",
     val isCloning: Boolean = false,
     val cloneProgressText: String = "",
+    val pendingOverwriteConfirm: PendingCloneRequest? = null,
     val feedbackMessage: String? = null,
     val errorMessage: String? = null
 )
@@ -52,6 +67,7 @@ class AccountsAndReposViewModel(
 
     private var deviceFlowJob: Job? = null
     private var cloneJob: Job? = null
+    private var pendingCloneOnCloned: ((ProjectWorkspace) -> Unit)? = null
     @Volatile
     private var cloneCancelled = false
 
@@ -296,16 +312,104 @@ class AccountsAndReposViewModel(
         }
     }
 
+    fun sanitizeFolderName(folderName: String, cleanUrl: String): String {
+        val raw = folderName.trim().ifBlank {
+            cleanUrl.substringAfterLast('/').removeSuffix(".git").ifBlank { "cloned-repo" }
+        }
+        val stripped = raw
+            .replace(Regex("[/\\\\:*?\"<>|\\u0000]"), "")
+            .trim()
+        return if (stripped.isBlank() || stripped == "." || stripped == "..") {
+            "cloned-repo"
+        } else {
+            stripped
+        }
+    }
+
+    private fun resolveCustomDirectParent(rawPath: String): Result<File> = runCatching {
+        val trimmed = rawPath.trim()
+        require(trimmed.isNotBlank()) { "Please enter a custom clone directory path." }
+        val homePath = container.termuxHomeDir.canonicalPath
+        val prefixPath = container.termuxEnvironmentInitializer.prefixDir.canonicalPath
+        val expanded = when {
+            trimmed == "~" -> homePath
+            trimmed.startsWith("~/") -> "$homePath/${trimmed.removePrefix("~/")}"
+            trimmed.startsWith("\$HOME/") -> "$homePath/${trimmed.removePrefix("\$HOME/")}"
+            trimmed == "\$HOME" -> homePath
+            trimmed.startsWith("\$PREFIX") -> error("Cannot clone directly into \$PREFIX ($prefixPath).")
+            else -> trimmed
+        }
+        val resolver = container.sharedStorageResolver
+        if (resolver.isSharedStoragePath(expanded)) {
+            val writableDir = resolver.resolveDirectOsFileForWrite(expanded)
+                ?: error(
+                    "Direct write access to '$expanded' is denied. Grant All Files Access (MANAGE_EXTERNAL_STORAGE) in Settings or use External Folder (SAF)."
+                )
+            if (!writableDir.exists()) {
+                require(writableDir.mkdirs()) {
+                    "Cannot create directory '$expanded'. Grant All Files Access or choose an existing writable folder."
+                }
+            }
+            require(writableDir.isDirectory && writableDir.canWrite()) {
+                "Custom directory '$expanded' is not writable."
+            }
+            writableDir
+        } else {
+            val dir = File(expanded).canonicalFile
+            val prefixCanon = container.termuxEnvironmentInitializer.prefixDir.canonicalFile
+            require(dir != prefixCanon && !dir.path.startsWith(prefixCanon.path + File.separator)) {
+                "Cannot clone inside \$PREFIX."
+            }
+            if (!dir.exists()) {
+                require(dir.mkdirs()) {
+                    "Cannot create directory '$expanded'. Verify path or storage permissions."
+                }
+            }
+            require(dir.isDirectory && dir.canWrite()) {
+                "Custom directory '$expanded' is not writable."
+            }
+            dir
+        }
+    }
+
+    fun dismissOverwriteClone() {
+        pendingCloneOnCloned = null
+        _uiState.update { it.copy(pendingOverwriteConfirm = null) }
+    }
+
+    fun confirmOverwriteClone() {
+        val pending = _uiState.value.pendingOverwriteConfirm ?: return
+        val callback = pendingCloneOnCloned ?: {}
+        pendingCloneOnCloned = null
+        _uiState.update { it.copy(pendingOverwriteConfirm = null) }
+        cloneRepository(
+            remoteUrl = pending.remoteUrl,
+            folderName = pending.folderName,
+            accountId = pending.accountId,
+            destinationMode = pending.destinationMode,
+            customSubdir = pending.customSubdir,
+            customDirectPath = pending.customDirectPath,
+            safTreeUriString = pending.safTreeUriString,
+            createSafSubfolder = pending.createSafSubfolder,
+            openSafAfterClone = pending.openSafAfterClone,
+            allowLocalFileUrl = pending.allowLocalFileUrl,
+            overwriteNonEmpty = true,
+            onCloned = callback
+        )
+    }
+
     fun cloneRepository(
         remoteUrl: String,
         folderName: String,
         accountId: String?,
         destinationMode: CloneDestinationMode = CloneDestinationMode.INTERNAL,
         customSubdir: String = "",
+        customDirectPath: String = "",
         safTreeUriString: String? = null,
         createSafSubfolder: Boolean = true,
         openSafAfterClone: Boolean = true,
         allowLocalFileUrl: Boolean = false,
+        overwriteNonEmpty: Boolean = false,
         onCloned: (ProjectWorkspace) -> Unit
     ) {
         val cleanUrl = TokenRedactor.stripCredentialsFromUrl(remoteUrl)
@@ -322,15 +426,24 @@ class AccountsAndReposViewModel(
             _uiState.update { it.copy(errorMessage = "Please select an external folder first.") }
             return
         }
+        if (destinationMode == CloneDestinationMode.CUSTOM_PATH && customDirectPath.isBlank()) {
+            _uiState.update { it.copy(errorMessage = "Please enter a custom clone directory path.") }
+            return
+        }
         cloneCancelled = false
         cloneJob?.cancel()
         cloneJob = viewModelScope.launch {
-            _uiState.update { it.copy(isCloning = true, cloneProgressText = "Preparing clone...", errorMessage = null) }
+            _uiState.update {
+                it.copy(
+                    isCloning = true,
+                    cloneProgressText = "Preparing clone...",
+                    pendingOverwriteConfirm = null,
+                    errorMessage = null
+                )
+            }
             val defaultSubdir = container.settingsRepository.settingsFlow.first().defaultWorkspaceSubdir
             val effectiveSubdir = customSubdir.trim().ifBlank { defaultSubdir }
-            val safeFolder = folderName.trim().ifBlank {
-                cleanUrl.substringAfterLast('/').removeSuffix(".git").ifBlank { "cloned-repo" }
-            }.replace(Regex("[^A-Za-z0-9._-]"), "-")
+            val safeFolder = sanitizeFolderName(folderName, cleanUrl)
 
             val stagingRoot: File? = if (destinationMode == CloneDestinationMode.EXTERNAL_SAF) {
                 File(container.appCacheDir, "jcode_clone_staging/${UUID.randomUUID()}").apply { mkdirs() }
@@ -340,14 +453,94 @@ class AccountsAndReposViewModel(
 
             try {
                 val storageMode = when (destinationMode) {
-                    CloneDestinationMode.INTERNAL, CloneDestinationMode.EXTERNAL_SAF -> WorkspaceStorageMode.INTERNAL
+                    CloneDestinationMode.INTERNAL,
+                    CloneDestinationMode.EXTERNAL_SAF,
+                    CloneDestinationMode.CUSTOM_PATH -> WorkspaceStorageMode.INTERNAL
                     CloneDestinationMode.EXTERNAL_APP_DATA -> WorkspaceStorageMode.EXTERNAL_APP_DATA
                 }
-                val destDir = if (stagingRoot != null) {
-                    File(stagingRoot, safeFolder)
-                } else {
-                    val root = container.internalWorkspaceManager.getWorkspacesRoot(effectiveSubdir, storageMode)
-                    File(root, safeFolder)
+                val destDir = when (destinationMode) {
+                    CloneDestinationMode.EXTERNAL_SAF -> File(stagingRoot!!, safeFolder)
+                    CloneDestinationMode.CUSTOM_PATH -> {
+                        val parentRes = resolveCustomDirectParent(customDirectPath)
+                        if (parentRes.isFailure) {
+                            _uiState.update {
+                                it.copy(
+                                    isCloning = false,
+                                    cloneProgressText = "",
+                                    errorMessage = parentRes.exceptionOrNull()?.message ?: "Invalid custom path."
+                                )
+                            }
+                            return@launch
+                        }
+                        File(parentRes.getOrThrow(), safeFolder)
+                    }
+                    CloneDestinationMode.INTERNAL,
+                    CloneDestinationMode.EXTERNAL_APP_DATA -> {
+                        val root = container.internalWorkspaceManager.getWorkspacesRoot(effectiveSubdir, storageMode)
+                        File(root, safeFolder)
+                    }
+                }
+
+                // Non-empty destination check with explicit user confirmation before overwriting
+                if (destinationMode != CloneDestinationMode.EXTERNAL_SAF) {
+                    if (destDir.exists() && destDir.isDirectory && !destDir.listFiles().isNullOrEmpty()) {
+                        if (!overwriteNonEmpty) {
+                            pendingCloneOnCloned = onCloned
+                            _uiState.update {
+                                it.copy(
+                                    isCloning = false,
+                                    cloneProgressText = "",
+                                    pendingOverwriteConfirm = PendingCloneRequest(
+                                        targetDisplayPath = destDir.absolutePath,
+                                        remoteUrl = remoteUrl,
+                                        folderName = safeFolder,
+                                        accountId = accountId,
+                                        destinationMode = destinationMode,
+                                        customSubdir = customSubdir,
+                                        customDirectPath = customDirectPath,
+                                        safTreeUriString = safTreeUriString,
+                                        createSafSubfolder = createSafSubfolder,
+                                        openSafAfterClone = openSafAfterClone,
+                                        allowLocalFileUrl = allowLocalFileUrl
+                                    )
+                                )
+                            }
+                            return@launch
+                        } else {
+                            destDir.deleteRecursively()
+                        }
+                    }
+                } else if (!safTreeUriString.isNullOrBlank() && !overwriteNonEmpty) {
+                    val safUri = Uri.parse(safTreeUriString)
+                    val nonEmptySaf = container.safWorkspaceManager.isSafDestinationNonEmpty(
+                        targetTreeUri = safUri,
+                        subfolderName = if (createSafSubfolder) safeFolder else null
+                    )
+                    if (nonEmptySaf) {
+                        val baseName = container.safWorkspaceManager.getFolderDisplayName(safUri) ?: "SAF"
+                        val display = if (createSafSubfolder) "SAF://$baseName/$safeFolder" else "SAF://$baseName"
+                        pendingCloneOnCloned = onCloned
+                        _uiState.update {
+                            it.copy(
+                                isCloning = false,
+                                cloneProgressText = "",
+                                pendingOverwriteConfirm = PendingCloneRequest(
+                                    targetDisplayPath = display,
+                                    remoteUrl = remoteUrl,
+                                    folderName = safeFolder,
+                                    accountId = accountId,
+                                    destinationMode = destinationMode,
+                                    customSubdir = customSubdir,
+                                    customDirectPath = customDirectPath,
+                                    safTreeUriString = safTreeUriString,
+                                    createSafSubfolder = createSafSubfolder,
+                                    openSafAfterClone = openSafAfterClone,
+                                    allowLocalFileUrl = allowLocalFileUrl
+                                )
+                            )
+                        }
+                        return@launch
+                    }
                 }
 
                 val account = accountId?.let { id -> accounts.value.firstOrNull { it.id == id } }
@@ -364,7 +557,10 @@ class AccountsAndReposViewModel(
                 )
 
                 cloneResult.onSuccess { clonedDir ->
-                    val verifyResult = container.jgitEngine.verifyClonedRepository(clonedDir)
+                    val verifyResult = container.jgitEngine.verifyClonedRepository(
+                        repoDir = clonedDir,
+                        expectedRemoteUrl = cleanUrl
+                    )
                     if (verifyResult.isFailure) {
                         _uiState.update {
                             it.copy(
@@ -387,6 +583,7 @@ class AccountsAndReposViewModel(
                             sourceDir = clonedDir,
                             targetTreeUri = safUri,
                             subfolderName = if (createSafSubfolder) safeFolder else null,
+                            overwriteNonEmpty = overwriteNonEmpty,
                             onProgress = { msg -> _uiState.update { st -> st.copy(cloneProgressText = msg) } }
                         )
                         if (exportRes.isFailure) {

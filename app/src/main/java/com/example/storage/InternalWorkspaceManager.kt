@@ -16,15 +16,27 @@ class InternalWorkspaceManager(
 
     fun isPermittedWorkspaceDirectory(dir: File): Boolean {
         val target = runCatching { dir.canonicalFile }.getOrNull() ?: return false
-        val bases = listOfNotNull(appFilesDir, externalAppFilesDir).mapNotNull {
+        val appBases = listOfNotNull(appFilesDir, externalAppFilesDir).mapNotNull {
             runCatching { it.canonicalFile }.getOrNull()
         }
-        return bases.any { base ->
+        val insideAppBase = appBases.any { base ->
             val rel = target.relativeToOrNull(base)?.invariantSeparatorsPath ?: return@any false
             val parts = rel.split('/').filter { it.isNotBlank() }
             if (parts.size < 2) return@any false
             val top = parts.first()
             top != "home" && top != "usr" && !top.startsWith("jcode_") && !top.startsWith(".")
+        }
+        if (insideAppBase) return true
+
+        val extBases = listOf(File("/storage/emulated/0"), File("/sdcard")).mapNotNull {
+            runCatching { it.canonicalFile }.getOrNull()
+        }.distinctBy { it.path }
+        return extBases.any { extBase ->
+            val rel = target.relativeToOrNull(extBase)?.invariantSeparatorsPath ?: return@any false
+            val parts = rel.split('/').filter { it.isNotBlank() }
+            parts.isNotEmpty() &&
+                !parts.first().equals("Android", ignoreCase = true) &&
+                !parts.first().startsWith(".")
         }
     }
 

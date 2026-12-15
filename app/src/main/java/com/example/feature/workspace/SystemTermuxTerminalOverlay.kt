@@ -129,6 +129,7 @@ fun SystemTermuxTerminalOverlay(
     onClose: () -> Unit,
     onRunCommand: (String) -> Unit,
     onInterrupt: () -> Unit,
+    onSendEof: () -> Unit = {},
     onTabComplete: (String) -> TabCompletionResult,
     onShowTabSuggestions: (List<String>) -> Unit,
     onRequestSharedStorageSaf: () -> Unit,
@@ -185,7 +186,7 @@ fun SystemTermuxTerminalOverlay(
     }
 
     val submitInlineCommand: (String) -> Unit = { rawText ->
-        val cmd = rawText.replace("\r\n", "\n").trimStart('\n').trimEnd('\n', ' ')
+        val cmd = rawText.replace("\r\n", "\n").trimStart('\n').trimEnd('\n')
         if (cmd.isNotEmpty()) {
             if (ctrlArmed && cmd.equals("l", ignoreCase = true)) {
                 onRunCommand("clear")
@@ -524,6 +525,10 @@ fun SystemTermuxTerminalOverlay(
                                                         inputField = TextFieldValue("")
                                                         onInterrupt()
                                                     }
+                                                    'd' -> {
+                                                        inputField = TextFieldValue("")
+                                                        onSendEof()
+                                                    }
                                                     'l' -> {
                                                         inputField = TextFieldValue("")
                                                         onRunCommand("clear")
@@ -531,10 +536,10 @@ fun SystemTermuxTerminalOverlay(
                                                     else -> inputField = next
                                                 }
                                             } else {
-                                                val addedTrailingNewline = next.text.endsWith('\n') &&
-                                                    next.selection.start == next.text.length &&
-                                                    next.text.length > inputField.text.length
-                                                if (addedTrailingNewline) {
+                                                val isSingleEnter = next.text.length - inputField.text.length == 1 &&
+                                                    next.text.endsWith('\n') &&
+                                                    next.selection.start == next.text.length
+                                                if (isSingleEnter) {
                                                     submitInlineCommand(next.text.dropLast(1))
                                                 } else {
                                                     inputField = next
@@ -583,6 +588,12 @@ fun SystemTermuxTerminalOverlay(
                                                             inputField = TextFieldValue("")
                                                             ctrlArmed = false
                                                             onInterrupt()
+                                                            true
+                                                        }
+                                                        keyEvent.isCtrlPressed && keyEvent.key == Key.D -> {
+                                                            inputField = TextFieldValue("")
+                                                            ctrlArmed = false
+                                                            onSendEof()
                                                             true
                                                         }
                                                         keyEvent.isCtrlPressed && keyEvent.key == Key.L -> {
@@ -678,6 +689,16 @@ fun SystemTermuxTerminalOverlay(
                             onInterrupt()
                             focusTerminalInput()
                         }
+                        TermuxExtraKeyChip(
+                            label = "CTRL+D",
+                            active = false,
+                            modifier = Modifier.testTag("termux_ctrl_d_btn")
+                        ) {
+                            ctrlArmed = false
+                            inputField = TextFieldValue("")
+                            onSendEof()
+                            focusTerminalInput()
+                        }
                         TermuxExtraKeyChip(label = "CTRL+L", active = false) {
                             ctrlArmed = false
                             onRunCommand("clear")
@@ -694,6 +715,7 @@ fun SystemTermuxTerminalOverlay(
 private fun TermuxExtraKeyChip(
     label: String,
     active: Boolean,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     Surface(
@@ -703,7 +725,7 @@ private fun TermuxExtraKeyChip(
             width = 1.dp,
             color = if (active) TermuxPalette.PromptAccent else TermuxPalette.Border
         ),
-        modifier = Modifier
+        modifier = modifier
             .defaultMinSize(minWidth = 48.dp, minHeight = 40.dp)
             .clip(RoundedCornerShape(8.dp))
             .clickable(onClick = onClick)

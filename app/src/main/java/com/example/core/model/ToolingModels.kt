@@ -224,12 +224,12 @@ enum class TerminalLevel(
     ),
     LEVEL_5_FULL_LINUX(
         levelNumber = 5,
-        displayName = "Full Linux Environment",
-        tierEn = "Most Complete",
-        tierId = "Paling lengkap",
-        sizeEstimateEn = "900 MB–2.5 GB",
-        sizeEstimateId = "900 MB–2.5 GB",
-        estimatedStorageBytes = 1400L * 1024L * 1024L,
+        displayName = "Full Bionic Environment",
+        tierEn = "Full Toolchain",
+        tierId = "Toolchain Penuh",
+        sizeEstimateEn = "Optional .deb packages",
+        sizeEstimateId = "Paket .deb opsional",
+        estimatedStorageBytes = 0L,
         latestVersion = "2.1.0"
     );
 

@@ -272,6 +272,14 @@ interface AppStrings {
     val setupSharedStorageCd: String
     val minimizePanel: String
     val terminalOnLabel: String
+    // Storage & File Access Settings
+    val storageAccessSection: String
+    val allFilesAccessTitle: String
+    val allFilesAccessGrantedDesc: String
+    val allFilesAccessMissingDesc: String
+    val grantAllFilesAccessBtn: String
+    val linkedSafRootsLabel: String
+    val linkSafFolderBtn: String
 }
 
 object EnglishStrings : AppStrings {
@@ -460,12 +468,12 @@ object EnglishStrings : AppStrings {
     override val lspCustomPackageUrlLabel = "Custom package / archive URL (optional)"
     override val lspNoPackagesMatch = "No LSP packages match your filter."
     override val lspProblemsLineColFormat = "Ln %d, Col %d"
-    override val terminalLevelsTitle = "JCode Terminal Levels (1–5)"
-    override val terminalLevelsSubtitle = "Choose the terminal capability tier you need, from lightweight built-in commands to a full PRoot Linux environment."
+    override val terminalLevelsTitle = "JCode Bionic Profiles (1–5)"
+    override val terminalLevelsSubtitle = "Choose the Android/Bionic capability profile you need. Native tools run from \$PREFIX/bin or APK jniLibs; missing binaries return exit code 127."
     override val terminalActiveLevelBadge = "ACTIVE"
     override val terminalInstalledLevelBadge = "INSTALLED"
     override val terminalNotInstalledBadge = "NOT INSTALLED"
-    override val terminalIncludedToolsLabel = "Included tools & runtimes"
+    override val terminalIncludedToolsLabel = "Profile capabilities"
     override val terminalStorageFootprintLabel = "Estimated footprint"
     override val terminalArchiveUrlOptionalLabel = "Custom bootstrap / archive URL (optional)"
     override val terminalInstallLevelBtn = "Install Level"
@@ -477,14 +485,14 @@ object EnglishStrings : AppStrings {
     override val terminalRuntimeStorageLabel = "Runtime storage used"
     override val terminalUpdateLevelBtn = "Update"
     override val terminalRepairLevelBtn = "Repair"
-    override val terminalLevelsTabLabel = "Terminal Levels (1–5)"
+    override val terminalLevelsTabLabel = "Bionic Profiles (1–5)"
     override val terminalPkgTabLabel = "Package Manager (pkg)"
-    override val pkgRepoSubtitle = "Termux-compatible Android/Bionic package database (ARM64). Isolated from Level 5 Debian/Ubuntu APT."
+    override val pkgRepoSubtitle = "Android/Bionic APT & dpkg package manager for com.jcode.editor (\$PREFIX). Installs real .deb archives with SHA-256 verification."
     override val pkgUpdateRepoBtn = "pkg update"
     override val pkgUpgradeAllBtn = "pkg upgrade"
     override val pkgSearchPlaceholder = "Search pkg packages..."
     override val pkgRepairBtn = "Repair"
-    override val pkgIsolatedNotice = "Level 5 PRoot Debian/Ubuntu uses separate 'apt'. Never mixed with Android 'pkg'."
+    override val pkgIsolatedNotice = "Strictly native Android/Bionic (no PRoot/Debian). Use 'pkg update [url]' or 'dpkg -i <file.deb>'."
     override val pkgBrokenBadge = "BROKEN"
     override val lspRuntimeStatusLabel = "Runtime Status"
     override val lspRestartBtn = "Restart"
@@ -523,9 +531,16 @@ object EnglishStrings : AppStrings {
     override val copiedAllMsg = "Copied terminal session to clipboard"
     override val copiedSelectedFormat = "Copied %d selected line(s)"
     override val dragToResizeCd = "Drag to resize bottom panel"
-    override val setupSharedStorageCd = "Link Android shared storage (SAF)"
+    override val setupSharedStorageCd = "Link Android shared storage"
     override val minimizePanel = "Minimize"
     override val terminalOnLabel = "TERMINAL ON"
+    override val storageAccessSection = "Shared Storage & Permissions"
+    override val allFilesAccessTitle = "All Files Access (/sdcard)"
+    override val allFilesAccessGrantedDesc = "Granted. Direct POSIX access to /sdcard, ~/storage/* symlinks, and custom external clone paths is active."
+    override val allFilesAccessMissingDesc = "Not granted. Enable All Files Access for direct /sdcard terminal and custom clone access, or use SAF folders."
+    override val grantAllFilesAccessBtn = "Grant All Files Access"
+    override val linkedSafRootsLabel = "Linked SAF fallback roots"
+    override val linkSafFolderBtn = "Link SAF Folder"
 }
 
 object IndonesianStrings : AppStrings {
@@ -714,12 +729,12 @@ object IndonesianStrings : AppStrings {
     override val lspCustomPackageUrlLabel = "URL paket / arsip kustom (opsional)"
     override val lspNoPackagesMatch = "Tidak ada paket LSP yang cocok dengan filter."
     override val lspProblemsLineColFormat = "Brs %d, Kol %d"
-    override val terminalLevelsTitle = "5 Level Terminal JCode"
-    override val terminalLevelsSubtitle = "Pilih tingkatan terminal sesuai kebutuhan, mulai dari Basic Terminal ringan hingga Full Linux Environment berbasis PRoot."
+    override val terminalLevelsTitle = "5 Profil Terminal JCode"
+    override val terminalLevelsSubtitle = "Pilih profil Android/Bionic sesuai kebutuhan. Biner native berjalan dari \$PREFIX/bin atau jniLibs APK; biner yang belum terpasang mengembalikan kode 127."
     override val terminalActiveLevelBadge = "AKTIF"
     override val terminalInstalledLevelBadge = "TERPASANG"
     override val terminalNotInstalledBadge = "BELUM TERPASANG"
-    override val terminalIncludedToolsLabel = "Paket & runtime yang disertakan"
+    override val terminalIncludedToolsLabel = "Kemampuan profil"
     override val terminalStorageFootprintLabel = "Perkiraan ukuran"
     override val terminalArchiveUrlOptionalLabel = "URL arsip / bootstrap kustom (opsional)"
     override val terminalInstallLevelBtn = "Pasang Level"
@@ -731,14 +746,14 @@ object IndonesianStrings : AppStrings {
     override val terminalRuntimeStorageLabel = "Penyimpanan runtime terpakai"
     override val terminalUpdateLevelBtn = "Perbarui"
     override val terminalRepairLevelBtn = "Perbaiki"
-    override val terminalLevelsTabLabel = "Level Terminal (1–5)"
+    override val terminalLevelsTabLabel = "Profil Bionic (1–5)"
     override val terminalPkgTabLabel = "Package Manager (pkg)"
-    override val pkgRepoSubtitle = "Database paket kompatibel Termux Android/Bionic (ARM64). Terisolasi dari APT Debian/Ubuntu Level 5."
+    override val pkgRepoSubtitle = "Pengelola paket APT & dpkg Android/Bionic untuk com.jcode.editor (\$PREFIX). Memasang arsip .deb asli dengan verifikasi SHA-256."
     override val pkgUpdateRepoBtn = "pkg update"
     override val pkgUpgradeAllBtn = "pkg upgrade"
     override val pkgSearchPlaceholder = "Cari paket pkg..."
     override val pkgRepairBtn = "Perbaiki"
-    override val pkgIsolatedNotice = "Linux PRoot Debian/Ubuntu Level 5 memakai 'apt' terpisah. Tidak dicampur dengan 'pkg' Android."
+    override val pkgIsolatedNotice = "Murni native Android/Bionic (tanpa PRoot/Debian). Gunakan 'pkg update [url]' atau 'dpkg -i <file.deb>'."
     override val pkgBrokenBadge = "RUSAK"
     override val lspRuntimeStatusLabel = "Status Runtime"
     override val lspRestartBtn = "Restart"
@@ -777,9 +792,16 @@ object IndonesianStrings : AppStrings {
     override val copiedAllMsg = "Seluruh sesi terminal disalin ke papan klip"
     override val copiedSelectedFormat = "%d baris terpilih disalin"
     override val dragToResizeCd = "Seret untuk mengubah ukuran panel bawah"
-    override val setupSharedStorageCd = "Tautkan penyimpanan bersama Android (SAF)"
+    override val setupSharedStorageCd = "Tautkan penyimpanan bersama Android"
     override val minimizePanel = "Perkecil"
     override val terminalOnLabel = "TERMINAL ON"
+    override val storageAccessSection = "Penyimpanan Bersama & Izin"
+    override val allFilesAccessTitle = "Akses Semua File (/sdcard)"
+    override val allFilesAccessGrantedDesc = "Diizinkan. Akses POSIX langsung ke /sdcard, symlink ~/storage/*, dan path clone kustom aktif."
+    override val allFilesAccessMissingDesc = "Belum diizinkan. Aktifkan Akses Semua File untuk akses /sdcard langsung di terminal & clone kustom, atau gunakan folder SAF."
+    override val grantAllFilesAccessBtn = "Izinkan Akses Semua File"
+    override val linkedSafRootsLabel = "Folder SAF fallback tertaut"
+    override val linkSafFolderBtn = "Tautkan Folder SAF"
 }
 
 fun stringsFor(language: AppLanguage): AppStrings = when (language) {

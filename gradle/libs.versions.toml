@@ -45,6 +45,7 @@ jgit = "6.10.0.202406032230-r"
 slf4jAndroid = "1.7.36"
 documentfile = "1.0.1"
 webkit = "1.12.1"
+xz = "1.10"
 
 
 [libraries]
@@ -104,6 +105,7 @@ jgit = { group = "org.eclipse.jgit", name = "org.eclipse.jgit", version.ref = "j
 slf4j-android = { group = "org.slf4j", name = "slf4j-android", version.ref = "slf4jAndroid" }
 androidx-documentfile = { group = "androidx.documentfile", name = "documentfile", version.ref = "documentfile" }
 androidx-webkit = { group = "androidx.webkit", name = "webkit", version.ref = "webkit" }
+tukaani-xz = { group = "org.tukaani", name = "xz", version.ref = "xz" }
 
 
 [plugins]
